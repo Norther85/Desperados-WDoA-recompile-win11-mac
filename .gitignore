@@ -29,6 +29,8 @@ Thumbs.db
 *.ogv
 *.ogg
 *.png
+# ...but the README's screenshots, put there on purpose
+!screenshots/*.png
 *.pkt
 *.stamp
 desperados_recomp.ini

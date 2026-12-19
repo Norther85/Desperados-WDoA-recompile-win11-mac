@@ -17,6 +17,16 @@ Lines and Beyond the Call of Duty recompilations. It uses the same toolkit
 > your own copy. The recompiled C is generated on your machine from your copy
 > and stays there: it is gitignored, like the game itself.
 
+## Screenshots
+
+<p align="center">
+  <img src="screenshots/1.png" width="49%" alt="The main menu, in the Mac app's window">
+  <img src="screenshots/2.png" width="49%" alt="The first mission, in the Mac app's window">
+</p>
+
+The Mac app on Apple silicon: the main menu and the first mission, with the
+nearest scaling and the vivid look.
+
 ## Status
 
 | | Status |
