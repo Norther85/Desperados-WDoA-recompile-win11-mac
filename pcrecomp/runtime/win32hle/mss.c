@@ -1,6 +1,8 @@
 /*
- * mss.c - the part of Miles (mss32.dll, RAD's Miles Sound System 6) that a
- * game's own audio DLL calls: its file and memory helpers, and the RIB
+ * mss.c - Miles (mss32.dll, RAD's Miles Sound System 4 to 6) for the games
+ * that call it: its file and memory helpers; the digital driver, its samples
+ * and its .wav streams, mixed here (Commandos: Behind Enemy Lines); Red Book
+ * audio, the CD's music, played from the disc image (cdrom.c); and the RIB
  * provider lookup that hands out an ASI codec, here an MP3 decoder on ffmpeg.
  *
  * Civilization III's sound.dll streams its music this way: it finds the
@@ -23,8 +25,9 @@
 #include "win32hle.h"
 
 /* ---- files and memory ---- */
-static void a_startup(void) { RET(1, 0); }
-static void a_shutdown(void) { RETV(0); }
+static void mss_reset(void);
+static void a_startup(void) { mss_reset(); RET(1, 0); }   /* the preferences back to their defaults, as Miles does */
+static void a_shutdown(void) { mss_reset(); RETV(0); }   /* every sample and stream stopped and let go */
 static void a_set_redist_directory(void) { static char dir[260]; RETP(dir, 1); }   /* the previous one */
 static void a_mem_alloc_lock(void) { RETP(hle_alloc(A32(0)), 1); }
 static void a_mem_free_lock(void) { hle_free(APTR(0)); RETV(1); }
@@ -259,11 +262,482 @@ static void r_request_interface(void) {
 }
 #endif
 
+
+/* ---- the digital driver (AIL_waveOutOpen): samples and streams ----
+ *
+ * Every sample and every stream is a voice, mixed here at 44.1 kHz stereo by
+ * a thread of its own into one host stream (dsound.c), about 50 ms ahead of
+ * the speakers. A sample's sound is decoded whole when the game hands it
+ * over (AIL_set_sample_file: a .wav image in guest memory, PCM or IMA ADPCM);
+ * a stream reads its .wav file a piece at a time as it plays. Volume and pan
+ * are Miles' 0..127 (pan 64 is the middle), status one of SMP_*. A handle is
+ * a small zeroed guest block, so a game that looks inside one reads zeros
+ * rather than faulting. HLE_MSSTRACE=1 logs the calls.
+ */
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MSS_RATE 44100
+#define MAX_VOICES 48
+enum { SMP_FREE = 1, SMP_DONE = 2, SMP_PLAYING = 4, SMP_STOPPED = 8 };
+
+typedef struct { int tag, channels, rate, bits, align, spb; uint32_t data_off, data_len; } wavinfo;
+typedef struct {
+    uint32_t h;                                          /* the guest's handle; 0: a free slot */
+    int used, stream, status, volume, pan, loops, played;
+    wavinfo w;
+    int16_t *pcm;                                        /* the whole sound, or the stream's piece of it */
+    uint32_t frames, cap;
+    double pos;                                          /* in frames of pcm */
+    FILE *f;                                             /* a stream's file, where its .wav starts in it, */
+    long base;                                           /* and where in its data it is */
+    uint32_t data_pos;
+    char name[64];
+} voice_t;
+
+static voice_t g_voice[MAX_VOICES];
+static pthread_mutex_t g_mss = PTHREAD_MUTEX_INITIALIZER;
+static int g_out = -1, g_master = 127, g_mixing;
+static uint32_t g_dig, g_redbook;
+static int32_t g_pref[64];
+int hle_mss_waveout_only;
+static int mss_trace(void) { static int on = -1; if (on < 0) on = getenv("HLE_MSSTRACE") != NULL; return on; }
+#define TRACE(...) do { if (mss_trace()) fprintf(stderr, "[mss] " __VA_ARGS__); } while (0)
+/* A handle's block is as big as Miles 3.6's SAMPLE (0x8D4 bytes), with the
+ * driver at +4 and the status at +8 kept as Miles keeps them, for a game that
+ * reads them there. */
+#define SAMPLE_BLOCK 0x900
+static void set_status(voice_t *v, int st) { v->status = st; MEM32(v->h + 8) = (uint32_t)st; }
+
+static uint32_t rd16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+static uint32_t rd32(const uint8_t *p) { return rd16(p) | rd16(p + 2) << 16; }
+
+/* A .wav's format and where its samples are; total bounds the data (the
+ * image's size, or the file's). */
+static int wav_parse(const uint8_t *p, uint32_t n, uint32_t total, wavinfo *w) {
+    memset(w, 0, sizeof *w);
+    if (n < 12 || memcmp(p, "RIFF", 4) || memcmp(p + 8, "WAVE", 4)) return 0;
+    int fmt = 0;
+    for (uint32_t o = 12; o + 8 <= n;) {
+        uint32_t len = rd32(p + o + 4);
+        if (!memcmp(p + o, "fmt ", 4) && len >= 16 && o + 24 <= n) {
+            const uint8_t *f = p + o + 8;
+            w->tag = (int)rd16(f), w->channels = (int)rd16(f + 2), w->rate = (int)rd32(f + 4);
+            w->align = (int)rd16(f + 12), w->bits = (int)rd16(f + 14);
+            if (len >= 20 && o + 28 <= n) w->spb = (int)rd16(f + 18);
+            fmt = 1;
+        } else if (!memcmp(p + o, "data", 4)) {
+            w->data_off = o + 8, w->data_len = len;
+            if (w->data_off > total) return 0;
+            if (w->data_len > total - w->data_off) w->data_len = total - w->data_off;
+            break;
+        }
+        o += 8 + len + (len & 1);
+    }
+    if (!fmt || !w->data_off || w->channels < 1 || w->channels > 2 || w->rate <= 0 || w->align <= 0) return 0;
+    if (w->tag == 1 && (w->bits == 8 || w->bits == 16)) return 1;
+    if (w->tag == 0x11 && w->bits == 4) {                /* IMA ADPCM */
+        if (w->spb <= 0) w->spb = (w->align - 4 * w->channels) * 8 / (4 * w->channels) + 1;
+        return w->spb > 0;
+    }
+    return 0;
+}
+
+static const int16_t ima_step[89] = { 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+    3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+    18500, 20350, 22385, 24623, 27086, 29794, 32767 };
+static int16_t ima_nibble(int *pred, int *idx, int nib) {
+    static const int8_t adj[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
+    int step = ima_step[*idx], d = step >> 3;
+    if (nib & 1) d += step >> 2;
+    if (nib & 2) d += step >> 1;
+    if (nib & 4) d += step;
+    *pred += nib & 8 ? -d : d;
+    *pred = *pred > 32767 ? 32767 : *pred < -32768 ? -32768 : *pred;
+    *idx += adj[nib & 7];
+    *idx = *idx < 0 ? 0 : *idx > 88 ? 88 : *idx;
+    return (int16_t)*pred;
+}
+/* Decode len bytes of a .wav's data into out (room for its frames, plus 8
+ * for an ADPCM block's tail); the frames made. */
+static uint32_t wav_decode(const wavinfo *w, const uint8_t *src, uint32_t len, int16_t *out) {
+    int ch = w->channels;
+    uint32_t n = 0;
+    if (w->tag == 1) {
+        uint32_t frames = len / (uint32_t)w->align;
+        for (uint32_t i = 0; i < frames * (uint32_t)ch; i++)
+            out[i] = w->bits == 8 ? (int16_t)((src[i] - 128) << 8) : (int16_t)rd16(src + 2 * i);
+        return frames;
+    }
+    for (uint32_t o = 0; o + 4u * (uint32_t)ch <= len; o += (uint32_t)w->align) {
+        const uint8_t *b = src + o, *end = src + (o + (uint32_t)w->align <= len ? o + (uint32_t)w->align : len);
+        int16_t *q = out + (size_t)n * ch;
+        int pred[2], idx[2];
+        for (int c = 0; c < ch; c++) {
+            pred[c] = (int16_t)rd16(b + 4 * c), idx[c] = b[4 * c + 2] > 88 ? 88 : b[4 * c + 2];
+            q[c] = (int16_t)pred[c];
+        }
+        uint32_t k = 1;
+        for (const uint8_t *p = b + 4 * ch; k < (uint32_t)w->spb && p + 4 * ch <= end; p += 4 * ch, k += 8)
+            for (int c = 0; c < ch; c++)
+                for (int j = 0; j < 4; j++) {
+                    q[(k + 2 * j) * ch + c] = ima_nibble(&pred[c], &idx[c], p[c * 4 + j] & 15);
+                    q[(k + 2 * j + 1) * ch + c] = ima_nibble(&pred[c], &idx[c], p[c * 4 + j] >> 4);
+                }
+        n += k < (uint32_t)w->spb ? k : (uint32_t)w->spb;
+    }
+    return n;
+}
+static uint32_t wav_frames_max(const wavinfo *w, uint32_t len) {
+    return w->tag == 1 ? len / (uint32_t)w->align : (len / (uint32_t)w->align + 1) * (uint32_t)w->spb;
+}
+
+/* A stream's next piece from its file: 0 at the end of its data. */
+static int stream_fill(voice_t *v) {
+    enum { PIECE = 8192 };
+    uint32_t left = v->w.data_len - v->data_pos;
+    uint32_t bytes = v->w.tag == 1 ? PIECE * (uint32_t)v->w.align : (PIECE / (uint32_t)v->w.spb + 1) * (uint32_t)v->w.align;
+    if (bytes > left) bytes = left;
+    if (!v->f || !bytes) return 0;
+    static uint8_t raw[(PIECE + 64) * 4 * 2];
+    if (bytes > sizeof raw) bytes = sizeof raw - sizeof raw % (uint32_t)v->w.align;
+    if (fseek(v->f, v->base + (long)(v->w.data_off + v->data_pos), SEEK_SET) != 0) return 0;
+    size_t got = fread(raw, 1, bytes, v->f);
+    if (!got) return 0;
+    uint32_t need = wav_frames_max(&v->w, (uint32_t)got) + 8;
+    if (need > v->cap) v->cap = need, v->pcm = (int16_t *)realloc(v->pcm, (size_t)need * 2 * sizeof(int16_t));
+    v->frames = wav_decode(&v->w, raw, (uint32_t)got, v->pcm);
+    v->data_pos += (uint32_t)got;
+    return v->frames > 0;
+}
+
+/* Mix one voice into acc (n stereo frames at MSS_RATE). */
+static void mix_voice(voice_t *v, float *acc, int n) {
+    double step = (double)v->w.rate / MSS_RATE;
+    float g = (float)v->volume / 127.0f * (float)g_master / 127.0f;
+    float gl = g * (v->pan <= 64 ? 1.0f : (127.0f - (float)v->pan) / 63.0f);
+    float gr = g * (v->pan >= 64 ? 1.0f : (float)v->pan / 64.0f);
+    int ch = v->w.channels;
+    for (int i = 0; i < n; i++) {
+        while (v->pos >= v->frames) {
+            double over = v->pos - v->frames;
+            if (v->stream && stream_fill(v)) { v->pos = over; continue; }   /* the file's next piece */
+            v->played++;                                 /* the end: again (loop count 0 is for ever), or done */
+            if (!v->frames || (v->loops != 0 && v->played >= v->loops)) { set_status(v, SMP_DONE); return; }
+            v->pos = 0;
+            if (v->stream) { v->data_pos = 0, v->frames = 0; if (!stream_fill(v)) { set_status(v, SMP_DONE); return; } }
+        }
+        uint32_t f0 = (uint32_t)v->pos, f1 = f0 + 1 < v->frames ? f0 + 1 : f0;
+        float k = (float)(v->pos - f0);
+        const int16_t *a = v->pcm + (size_t)f0 * ch, *b = v->pcm + (size_t)f1 * ch;
+        float l = a[0] + (b[0] - a[0]) * k, r = ch > 1 ? a[1] + (b[1] - a[1]) * k : l;
+        acc[2 * i] += l * gl, acc[2 * i + 1] += r * gr;
+        v->pos += step;
+    }
+}
+
+static void *mixer(void *arg) {
+    (void)arg;
+    enum { CHUNK = 512, AHEAD = 2205 };
+    static float acc[CHUNK * 2];
+    static int16_t out[CHUNK * 2];
+    for (;;) {
+        if (g_out >= 0 && hle_audio_stream_queued(g_out) >= AHEAD) {
+            struct timespec t = { 0, 4 * 1000000L };
+            nanosleep(&t, NULL);
+            continue;
+        }
+        memset(acc, 0, sizeof acc);
+        pthread_mutex_lock(&g_mss);
+        for (int i = 0; i < MAX_VOICES; i++)
+            if (g_voice[i].used && g_voice[i].status == SMP_PLAYING) mix_voice(&g_voice[i], acc, CHUNK);
+        pthread_mutex_unlock(&g_mss);
+        for (int i = 0; i < CHUNK * 2; i++) out[i] = (int16_t)(acc[i] > 32767 ? 32767 : acc[i] < -32768 ? -32768 : acc[i]);
+        if (g_out >= 0) hle_audio_stream_push(g_out, out, CHUNK);
+        else { struct timespec t = { 0, (long)CHUNK * 1000000000L / MSS_RATE }; nanosleep(&t, NULL); }   /* no sound: keep time */
+    }
+    return NULL;
+}
+
+static voice_t *voice_of(uint32_t h) {
+    for (int i = 0; h && i < MAX_VOICES; i++) if (g_voice[i].used && g_voice[i].h == h) return &g_voice[i];
+    return NULL;
+}
+static voice_t *voice_new(int stream) {                  /* with g_mss held */
+    for (int i = 0; i < MAX_VOICES; i++)
+        if (!g_voice[i].used) {
+            voice_t *v = &g_voice[i];
+            uint32_t h = v->h ? v->h : hle_va(hle_alloc(SAMPLE_BLOCK));   /* a slot keeps its guest block */
+            int16_t *pcm = v->pcm;
+            uint32_t cap = v->cap;
+            memset(v, 0, sizeof *v);
+            v->h = h, v->pcm = pcm, v->cap = cap;
+            v->used = 1, v->stream = stream, v->volume = 127, v->pan = 64, v->loops = 1;
+            MEM32(h + 4) = g_dig;
+            set_status(v, SMP_DONE);
+            return v;
+        }
+    return NULL;
+}
+static void voice_free(voice_t *v) {                     /* with g_mss held */
+    if (v->f) fclose(v->f), v->f = NULL;
+    v->used = 0, v->frames = 0;
+    set_status(v, SMP_FREE);
+}
+
+#define DIG_USE_WAVEOUT 15
+static void mss_reset(void) {
+    pthread_mutex_lock(&g_mss);
+    for (int i = 0; i < MAX_VOICES; i++) if (g_voice[i].used) voice_free(&g_voice[i]);
+    memset(g_pref, 0, sizeof g_pref);
+    g_master = 127;
+    pthread_mutex_unlock(&g_mss);
+}
+static void d_waveOutOpen(void) {                        /* (&driver, &hwaveout, device, format): 0 is success */
+    if (hle_mss_waveout_only && !g_pref[DIG_USE_WAVEOUT]) {
+        TRACE("AIL_waveOutOpen: no DirectSound here (hle_mss_waveout_only): the game is to ask for waveOut\n");
+        if (A32(0)) MEM32(A32(0)) = 0;
+        RET(0xFFFFFFFFu, 4);
+    }
+    pthread_mutex_lock(&g_mss);
+    if (!g_dig) g_dig = hle_va(hle_alloc(256));
+    if (!g_mixing) {
+        g_out = hle_audio_stream_open(MSS_RATE, 2);
+        pthread_t t;
+        pthread_create(&t, NULL, mixer, NULL);
+        pthread_detach(t);
+        g_mixing = 1;
+    }
+    pthread_mutex_unlock(&g_mss);
+    if (A32(0)) MEM32(A32(0)) = g_dig;
+    if (A32(1)) MEM32(A32(1)) = 0x57410001u;
+    TRACE("AIL_waveOutOpen: digital driver %08X, %d Hz stereo%s\n", g_dig, MSS_RATE, g_out < 0 ? " (no sound device)" : "");
+    RET(0, 4);
+}
+static void d_set_DirectSound_HWND(void) { RETV(2); }
+static void d_set_preference(void) {                     /* (number, value): the previous value */
+    uint32_t i = A32(0);
+    int32_t old = i < 64 ? g_pref[i] : 0;
+    if (i < 64) g_pref[i] = (int32_t)A32(1);
+    RET((uint32_t)old, 2);
+}
+static void d_get_preference(void) { RET(A32(0) < 64 ? (uint32_t)g_pref[A32(0)] : 0u, 1); }
+static void d_lock(void) { RETV(0); }                    /* every call here is whole on its own */
+static void d_unlock(void) { RETV(0); }
+static void d_set_digital_master_volume(void) { g_master = (int)A32(1) > 127 ? 127 : (int)A32(1) < 0 ? 0 : (int)A32(1); RETV(2); }
+static void d_digital_master_volume(void) { RET((uint32_t)g_master, 1); }
+
+static void d_allocate_sample_handle(void) {             /* (driver) */
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_new(0);
+    pthread_mutex_unlock(&g_mss);
+    if (!v) fprintf(stderr, "[mss] AIL_allocate_sample_handle: all %d in use\n", MAX_VOICES);
+    RET(v ? v->h : 0u, 1);
+}
+static void d_release_sample_handle(void) {
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_of(A32(0));
+    if (v && !v->stream) voice_free(v);
+    pthread_mutex_unlock(&g_mss);
+    RETV(1);
+}
+static void d_init_sample(void) {                        /* the defaults: stopped, full volume, the middle, once */
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_of(A32(0));
+    if (v) set_status(v, SMP_DONE), v->volume = 127, v->pan = 64, v->loops = 1, v->frames = 0, v->pos = 0;
+    pthread_mutex_unlock(&g_mss);
+    RETV(1);
+}
+static void d_set_sample_file(void) {                    /* (sample, image, block): 1 if it can play it */
+    const uint8_t *img = (const uint8_t *)APTR(1);
+    wavinfo w;
+    int ok = img && wav_parse(img, 4096, 0x7FFFFFFFu, &w);
+    if (ok) {
+        uint32_t room = wav_frames_max(&w, w.data_len) + 8;
+        int16_t *pcm = (int16_t *)malloc((size_t)room * 2 * sizeof(int16_t));
+        uint32_t frames = pcm ? wav_decode(&w, img + w.data_off, w.data_len, pcm) : 0;
+        pthread_mutex_lock(&g_mss);
+        voice_t *v = voice_of(A32(0));
+        if (v && pcm) {
+            free(v->pcm);
+            v->pcm = pcm, v->cap = room, v->frames = frames, v->w = w, v->pos = 0;
+            set_status(v, SMP_DONE);
+            pcm = NULL;
+        } else ok = 0;
+        pthread_mutex_unlock(&g_mss);
+        free(pcm);
+        TRACE("AIL_set_sample_file(%08X): %d Hz, %d ch, %d bit, %u frames\n", A32(0), w.rate, w.channels, w.bits, frames);
+    } else {
+        static int said;
+        if (!said++) fprintf(stderr, "[mss] AIL_set_sample_file: not a .wav this Miles plays (PCM, IMA ADPCM)\n");
+    }
+    RET((uint32_t)ok, 3);
+}
+static void d_set_sample_volume(void) { pthread_mutex_lock(&g_mss); voice_t *v = voice_of(A32(0)); if (v) v->volume = (int)A32(1) < 0 ? 0 : (int)A32(1) > 127 ? 127 : (int)A32(1); pthread_mutex_unlock(&g_mss); RETV(2); }
+static void d_set_sample_pan(void) { pthread_mutex_lock(&g_mss); voice_t *v = voice_of(A32(0)); if (v) v->pan = (int)A32(1) < 0 ? 0 : (int)A32(1) > 127 ? 127 : (int)A32(1); pthread_mutex_unlock(&g_mss); RETV(2); }
+static void d_set_sample_loop_count(void) { pthread_mutex_lock(&g_mss); voice_t *v = voice_of(A32(0)); if (v) v->loops = (int)A32(1); pthread_mutex_unlock(&g_mss); RETV(2); }
+static void d_start_sample(void) {
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_of(A32(0));
+    if (v) v->pos = 0, v->played = 0, set_status(v, v->frames ? SMP_PLAYING : SMP_DONE);
+    pthread_mutex_unlock(&g_mss);
+    RETV(1);
+}
+static void d_end_sample(void) {
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_of(A32(0));
+    if (v && v->status != SMP_FREE) set_status(v, SMP_DONE);
+    pthread_mutex_unlock(&g_mss);
+    RETV(1);
+}
+static void d_sample_status(void) {
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_of(A32(0));
+    uint32_t st = v ? (uint32_t)v->status : SMP_FREE;
+    pthread_mutex_unlock(&g_mss);
+    RET(st, 1);
+}
+
+/* (driver, file name, buffer size). The name "\\\\<n>" is a file the game has
+ * open already, its Win32 handle n in decimal: the .wav starts where that
+ * file is now (Commandos streams its music out of WARGAME.DIR so). */
+static void d_open_stream(void) {
+    char host[1024];
+    const char *name = ASTR(1);
+    FILE *f = NULL;
+    long base = 0;
+    if (name && name[0] == '\\' && name[1] == '\\') {
+        const char *d = name;
+        while (*d == '\\') d++;
+        char *end;
+        unsigned long h = strtoul(d, &end, 10);
+        int fd = *d && !*end ? hle_file_fd((uint32_t)h) : -1;
+        int mine = fd >= 0 ? dup(fd) : -1;
+        if (mine >= 0) base = lseek(fd, 0, SEEK_CUR), f = fdopen(mine, "rb");
+        if (mine >= 0 && !f) close(mine);
+    } else if (name && hle_host_path(name, host, sizeof host)) f = fopen(host, "rb");
+    uint8_t head[4096];
+    size_t n = f && fseek(f, base, SEEK_SET) == 0 ? fread(head, 1, sizeof head, f) : 0;
+    long total = 0;
+    if (f && fseek(f, 0, SEEK_END) == 0) total = ftell(f) - base;
+    wavinfo w;
+    if (!f || total <= 0 || !wav_parse(head, (uint32_t)n, (uint32_t)total, &w)) {
+        fprintf(stderr, "[mss] AIL_open_stream(%s): %s\n", name ? name : "(null)", f ? "not a .wav this Miles plays" : "no such file");
+        if (f) fclose(f);
+        RET(0, 3);
+    }
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_new(1);
+    if (v) {
+        v->f = f, v->base = base, v->w = w;
+        set_status(v, SMP_STOPPED);
+        const char *base = strrchr(name, '\\');
+        snprintf(v->name, sizeof v->name, "%s", base ? base + 1 : name);
+    }
+    pthread_mutex_unlock(&g_mss);
+    if (!v) { fclose(f); RET(0, 3); }
+    TRACE("AIL_open_stream(%s) = %08X: %d Hz, %d ch, %d bit, %u bytes\n", name, v->h, w.rate, w.channels, w.bits, w.data_len);
+    RET(v->h, 3);
+}
+static void d_close_stream(void) {
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_of(A32(0));
+    if (v && v->stream) voice_free(v);
+    pthread_mutex_unlock(&g_mss);
+    RETV(1);
+}
+static void d_start_stream(void) {                       /* from the start */
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_of(A32(0));
+    if (v && v->stream) {
+        v->data_pos = 0, v->frames = 0, v->pos = 0, v->played = 0;
+        set_status(v, stream_fill(v) ? SMP_PLAYING : SMP_DONE);
+        TRACE("AIL_start_stream(%s)\n", v->name);
+    }
+    pthread_mutex_unlock(&g_mss);
+    RETV(1);
+}
+static void d_pause_stream(void) {                       /* (stream, 1 pauses, 0 goes on) */
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_of(A32(0));
+    if (v && v->stream) {
+        if (A32(1) && v->status == SMP_PLAYING) set_status(v, SMP_STOPPED);
+        else if (!A32(1) && v->status == SMP_STOPPED) {
+            if (!v->frames && !v->data_pos) set_status(v, stream_fill(v) ? SMP_PLAYING : SMP_DONE);
+            else set_status(v, SMP_PLAYING);
+        }
+    }
+    pthread_mutex_unlock(&g_mss);
+    RETV(2);
+}
+static void d_stream_status(void) {
+    pthread_mutex_lock(&g_mss);
+    voice_t *v = voice_of(A32(0));
+    uint32_t st = v ? (uint32_t)v->status : SMP_FREE;
+    pthread_mutex_unlock(&g_mss);
+    RET(st, 1);
+}
+static void d_set_stream_loop_count(void) { pthread_mutex_lock(&g_mss); voice_t *v = voice_of(A32(0)); if (v) v->loops = (int)A32(1); pthread_mutex_unlock(&g_mss); RETV(2); }
+static void d_set_stream_volume(void) { pthread_mutex_lock(&g_mss); voice_t *v = voice_of(A32(0)); if (v) v->volume = (int)A32(1) < 0 ? 0 : (int)A32(1) > 127 ? 127 : (int)A32(1); pthread_mutex_unlock(&g_mss); RETV(2); }
+static void d_set_stream_pan(void) { pthread_mutex_lock(&g_mss); voice_t *v = voice_of(A32(0)); if (v) v->pan = (int)A32(1) < 0 ? 0 : (int)A32(1) > 127 ? 127 : (int)A32(1); pthread_mutex_unlock(&g_mss); RETV(2); }
+static void d_stream_volume(void) { pthread_mutex_lock(&g_mss); voice_t *v = voice_of(A32(0)); uint32_t r = v ? (uint32_t)v->volume : 0; pthread_mutex_unlock(&g_mss); RET(r, 1); }
+static void d_stream_pan(void) { pthread_mutex_lock(&g_mss); voice_t *v = voice_of(A32(0)); uint32_t r = v ? (uint32_t)v->pan : 64; pthread_mutex_unlock(&g_mss); RET(r, 1); }
+
+/* ---- Red Book audio: the CD's music (cdrom.c plays it from the image) ----
+ * Positions are ms, a track's start and end from AIL_redbook_track_info. */
+static int g_rb_volume = 127;
+static void rb_open(void) {                              /* (which CD-ROM drive): the one there is */
+    if (!g_redbook) g_redbook = hle_va(hle_alloc(16));
+    TRACE("AIL_redbook_open(%u): %d tracks\n", A32(0), hle_cd_tracks());
+    RET(hle_cd_tracks() ? g_redbook : 0u, 1);
+}
+static void rb_close(void) { hle_cd_stop(); RETV(1); }
+static void rb_tracks(void) { RET((uint32_t)hle_cd_tracks(), 1); }
+static void rb_track_info(void) {                        /* (hand, track, &start ms, &end ms) */
+    uint32_t a = 0, b = 0;
+    hle_cd_track_ms((int)A32(1), &a, &b);
+    if (A32(2)) MEM32(A32(2)) = a;
+    if (A32(3)) MEM32(A32(3)) = b;
+    TRACE("AIL_redbook_track_info(%u): %u-%u ms\n", A32(1), a, b);
+    RETV(4);
+}
+static void rb_play(void) { hle_cd_play_ms(A32(1), A32(2)); RET(A32(1), 3); }
+static void rb_stop(void) { hle_cd_stop(); RET(0, 1); }
+static void rb_position(void) { RET(hle_cd_position_ms(), 1); }
+static void rb_volume(void) { RET((uint32_t)g_rb_volume, 1); }
+static void rb_set_volume(void) {
+    g_rb_volume = (int)A32(1) < 0 ? 0 : (int)A32(1) > 127 ? 127 : (int)A32(1);
+    hle_cd_volume((float)g_rb_volume / 127.0f);
+    RET((uint32_t)g_rb_volume, 2);
+}
+
 const win32hle_shim win32hle_mss[] = {
     { "_AIL_startup@0", a_startup }, { "_AIL_shutdown@0", a_shutdown },
     { "_AIL_set_redist_directory@4", a_set_redist_directory },
     { "_AIL_mem_alloc_lock@4", a_mem_alloc_lock }, { "_AIL_mem_free_lock@4", a_mem_free_lock },
     { "_AIL_file_size@4", a_file_size }, { "_AIL_file_read@8", a_file_read },
     { "RIB_find_file_provider", r_find_file_provider }, { "RIB_request_interface", r_request_interface },
+    { "_AIL_waveOutOpen@16", d_waveOutOpen }, { "_AIL_set_DirectSound_HWND@8", d_set_DirectSound_HWND },
+    { "_AIL_set_preference@8", d_set_preference }, { "_AIL_get_preference@4", d_get_preference },
+    { "_AIL_lock@0", d_lock }, { "_AIL_unlock@0", d_unlock },
+    { "_AIL_set_digital_master_volume@8", d_set_digital_master_volume }, { "_AIL_digital_master_volume@4", d_digital_master_volume },
+    { "_AIL_allocate_sample_handle@4", d_allocate_sample_handle }, { "_AIL_release_sample_handle@4", d_release_sample_handle },
+    { "_AIL_init_sample@4", d_init_sample }, { "_AIL_set_sample_file@12", d_set_sample_file },
+    { "_AIL_set_sample_volume@8", d_set_sample_volume }, { "_AIL_set_sample_pan@8", d_set_sample_pan },
+    { "_AIL_set_sample_loop_count@8", d_set_sample_loop_count }, { "_AIL_start_sample@4", d_start_sample },
+    { "_AIL_end_sample@4", d_end_sample }, { "_AIL_sample_status@4", d_sample_status },
+    { "_AIL_open_stream@12", d_open_stream }, { "_AIL_close_stream@4", d_close_stream },
+    { "_AIL_start_stream@4", d_start_stream }, { "_AIL_pause_stream@8", d_pause_stream },
+    { "_AIL_stream_status@4", d_stream_status }, { "_AIL_set_stream_loop_count@8", d_set_stream_loop_count },
+    { "_AIL_set_stream_volume@8", d_set_stream_volume }, { "_AIL_stream_volume@4", d_stream_volume },
+    { "_AIL_set_stream_pan@8", d_set_stream_pan }, { "_AIL_stream_pan@4", d_stream_pan },
+    { "_AIL_redbook_open@4", rb_open }, { "_AIL_redbook_close@4", rb_close },
+    { "_AIL_redbook_tracks@4", rb_tracks }, { "_AIL_redbook_track_info@16", rb_track_info },
+    { "_AIL_redbook_play@12", rb_play }, { "_AIL_redbook_stop@4", rb_stop },
+    { "_AIL_redbook_position@4", rb_position },
+    { "_AIL_redbook_volume@4", rb_volume }, { "_AIL_redbook_set_volume@8", rb_set_volume },
     { 0, 0 }
 };

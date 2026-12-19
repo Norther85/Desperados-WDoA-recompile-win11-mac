@@ -83,6 +83,7 @@ static surf_t *g_primary;
 static uint32_t g_vt_dd, g_vt_dd2, g_vt_dd4, g_vt_surf, g_vt_pal, g_vt_clip;
 static uint32_t g_dd, g_dd2, g_dd4;                      /* the one DirectDraw object, all three faces */
 static volatile unsigned g_frame_seq;                    /* bumped when the primary may have changed */
+unsigned hle_dd_seq(void) { return g_frame_seq; }
 static int g_flipping;                                   /* marking the primary for a Flip */
 int hle_dd_flipping(void) { return g_flipping; }
 
@@ -127,6 +128,13 @@ surf_t *hle_dd_surf(uint32_t obj) {
 }
 void hle_dd_mark(surf_t *s) { s->gen++; if (s == g_primary) { g_frame_seq++; if (hle_dd_primary_hook) hle_dd_primary_hook(); } }
 void hle_dd_mode(int *w, int *h, int *bpp) { *w = g_mode_w, *h = g_mode_h, *bpp = g_mode_bpp; }
+/* An offscreen surface object for a host to hand the game (a movie
+ * player's sample), in bpp or the display's own: 0 before DirectDraw is. */
+static uint32_t new_surface(int w, int h, int bpp, uint32_t caps, int primary);
+uint32_t hle_dd_new_surface(int w, int h, int bpp) {
+    if (!g_vt_surf || w <= 0 || h <= 0) return 0;
+    return new_surface(w, h, bpp ? bpp : g_mode_bpp, 0x40u | 0x800u, 0);   /* OFFSCREENPLAIN | SYSTEMMEMORY */
+}
 
 static void masks(int bpp, uint32_t *r, uint32_t *g, uint32_t *b) {
     if (bpp == 16) *r = 0xF800, *g = 0x07E0, *b = 0x001F;
@@ -385,11 +393,24 @@ static void set_mode(int w, int h, int bpp) {
 }
 static void dd_SetDisplayMode(void)  { set_mode((int)A32(1), (int)A32(2), (int)A32(3)); RET(DD_OK, 4); }
 static void dd2_SetDisplayMode(void) { set_mode((int)A32(1), (int)A32(2), (int)A32(3)); RET(DD_OK, 6); }
-static void dd_WaitForVerticalBlank(void) {              /* (this, flags, event): the next 60 Hz tick */
-    uint32_t now = hle_ticks_ms(), wait = 16 - now % 16;
+/* (this, flags, event): the next vertical blank of a display at 59.94 Hz, a
+ * rate real displays run at (60/1.001). It was the next 16 ms of the clock,
+ * a display at 62.5 Hz. Not 60 exactly: a game that waits out its frame in
+ * blanks, until a frame's time has gone (Commandos' menus: 50 ms), on a
+ * display at exactly 60 Hz comes to the end of the 3rd blank just at its
+ * time, and as the wake-ups jitter, half its frames waited a 4th (66.7 ms);
+ * at 59.94 the 3rd blank comes 0.05 ms after. The thread sleeps to 0.3 ms
+ * short of the blank and spins the rest, so every wait ends just as it. */
+static void dd_WaitForVerticalBlank(void) {
+    hle_pace_vblank();
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+    uint64_t n = now * 60u / 1001000u + 1, due = (n * 1001000u + 59u) / 60u;   /* blank n at n * 1001/60 ms */
     hle_block_begin();
-    struct timespec ts = { 0, (long)wait * 1000000L };
-    nanosleep(&ts, NULL);
+    if (due - now > 300) hle_sleep_us(due - now - 300);
+    do clock_gettime(CLOCK_MONOTONIC, &ts);
+    while ((uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u < due);
     hle_block_end();
     RET(DD_OK, 3);
 }

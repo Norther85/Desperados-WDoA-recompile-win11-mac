@@ -97,24 +97,41 @@ static int is_device(const char *p, char *host, size_t n) {
 }
 
 int hle_filetrace_on;                                   /* a host's switch (its --filetrace) */
-int hle_filetrace(void) {
+int hle_filetrace(void) {                               /* HLE_FILETRACE=2 adds every read and seek */
     static int on = -1;
-    if (on < 0) on = getenv("HLE_FILETRACE") != NULL;
-    return on || hle_filetrace_on;
+    if (on < 0) on = getenv("HLE_FILETRACE") ? atoi(getenv("HLE_FILETRACE")) > 1 ? 2 : 1 : 0;
+    return on ? on : hle_filetrace_on;
 }
 
 /* CreateFileA(name,access,share,sa,disp,flags,template). access GENERIC_READ
  * 0x80000000, GENERIC_WRITE 0x40000000; disp CREATE_NEW 1, CREATE_ALWAYS 2,
  * OPEN_EXISTING 3, OPEN_ALWAYS 4, TRUNCATE_EXISTING 5. */
-static void k_CreateFileA(void) {
-    const char *name = ASTR(0);
-    uint32_t access = A32(1), disp = A32(4);
+/* Whether the folder name is in exists (the game's, or the overlay's alone). */
+static int parent_dir_exists(const char *name) {
+    char parent[1024], host[1024];
+    struct stat st;
+    const char *a = strrchr(name, '\\'), *b = strrchr(name, '/'), *e = a > b ? a : b;
+    if (!e) return 1;                                         /* the current folder */
+    size_t len = (size_t)(e - name);
+    if (!len || len >= sizeof parent || (len == 2 && name[1] == ':')) return 1;   /* a root */
+    memcpy(parent, name, len), parent[len] = 0;
+    return hle_host_path(parent, host, sizeof host) && stat(host, &st) == 0 && S_ISDIR(st.st_mode);
+}
+static uint32_t create_file(const char *name, uint32_t access, uint32_t disp, uint32_t flags) {
     char path[1024];
     int exists = 0;
-    if (!name || !*name) { hle_set_last_error(ERROR_PATH_NOT_FOUND); RET(INVALID_HANDLE, 7); }
+    if (!name || !*name) { hle_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE; }
     if (is_device(name, path, sizeof path)) {
-        if (!path[0]) { hle_set_last_error(ERROR_FILE_NOT_FOUND); RET(INVALID_HANDLE, 7); }
+        if (!path[0]) { hle_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE; }
         exists = 1;
+    } else if (!(access & 0x40000000u) && (disp == 1 || disp == 2 || disp == 4) && !parent_dir_exists(name)) {
+        /* Made only to be read, in a folder that is not there: Windows fails
+         * it (ERROR_PATH_NOT_FOUND), and a game can count on that. Commandos
+         * opens DATOS\MISIONES\*.MIS with OPEN_ALWAYS to look for loose copies
+         * of what its archive holds, in a folder it does not ship; making the
+         * folder, as a write does below, left an empty file for each one. */
+        hle_set_last_error(ERROR_PATH_NOT_FOUND);
+        return INVALID_HANDLE;
     } else if ((access & 0x40000000u) || disp == 1 || disp == 2 || disp == 4) {
         /* a write or a create: under a mod's overlay, into the overlay (a file
          * opened to change in place is copied there first) */
@@ -135,19 +152,43 @@ static void k_CreateFileA(void) {
     default: break;
     }
     struct stat st;
-    if (exists && stat(path, &st) == 0 && S_ISDIR(st.st_mode) && !(A32(5) & 0x02000000u)) {
+    if (exists && stat(path, &st) == 0 && S_ISDIR(st.st_mode) && !(flags & 0x02000000u)) {
         hle_set_last_error(ERROR_ACCESS_DENIED);    /* a directory, without FILE_FLAG_BACKUP_SEMANTICS */
-        RET(INVALID_HANDLE, 7);
+        return INVALID_HANDLE;
     }
     int fd = open(path, fl | O_CLOEXEC, 0644);
     if (hle_filetrace())
-        fprintf(stderr, "[file] CreateFileA \"%s\" -> %s %s\n", name, path, fd >= 0 ? "ok" : strerror(errno));
-    if (fd < 0) { hle_set_last_error(errno_to_win(errno)); RET(INVALID_HANDLE, 7); }
+        fprintf(stderr, "[file] CreateFileA \"%s\" %s%s disp %u -> %s %s\n", name, rd ? "r" : "", wr ? "w" : "",
+                disp, path, fd >= 0 ? "ok" : strerror(errno));
+    if (fd < 0) { hle_set_last_error(errno_to_win(errno)); return INVALID_HANDLE; }
     if ((fl & O_CREAT) && !exists) hle_path_changed();
     hle_set_last_error(exists && (disp == 2 || disp == 4) ? ERROR_ALREADY_EXISTS : 0);
-    RET(new_file(fd), 7);
+    return new_file(fd);
 }
 
+static void k_CreateFileA(void) { uint32_t h = create_file(ASTR(0), A32(1), A32(4), A32(5)); RET(h, 7); }
+
+/* A guest's UTF-16 string as UTF-8, as the host's file names are. */
+static const char *narrow(uint32_t wide, char *out, size_t n) {
+    const uint16_t *w = (const uint16_t *)hle_ptr(wide);
+    size_t k = 0;
+    if (!wide) return NULL;
+    for (; *w && k + 4 < n; w++) {
+        uint32_t c = *w;
+        if (c >= 0xD800 && c < 0xDC00 && w[1] >= 0xDC00 && w[1] < 0xE000) c = 0x10000 + ((c - 0xD800) << 10) + (*++w - 0xDC00);
+        if (c < 0x80) out[k++] = (char)c;
+        else if (c < 0x800) out[k++] = (char)(0xC0 | c >> 6), out[k++] = (char)(0x80 | (c & 0x3F));
+        else if (c < 0x10000) out[k++] = (char)(0xE0 | c >> 12), out[k++] = (char)(0x80 | (c >> 6 & 0x3F)), out[k++] = (char)(0x80 | (c & 0x3F));
+        else out[k++] = (char)(0xF0 | c >> 18), out[k++] = (char)(0x80 | (c >> 12 & 0x3F)), out[k++] = (char)(0x80 | (c >> 6 & 0x3F)), out[k++] = (char)(0x80 | (c & 0x3F));
+    }
+    out[k] = 0;
+    return out;
+}
+static void k_CreateFileW(void) {
+    char name[1024];
+    uint32_t h = create_file(narrow(A32(0), name, sizeof name), A32(1), A32(4), A32(5));
+    RET(h, 7);
+}
 static void k_ReadFile(void) {                           /* (h,buf,n,&read,ovl) */
     int fd = fd_of(A32(0));
     uint8_t *buf = (uint8_t *)APTR(1);
@@ -161,6 +202,11 @@ static void k_ReadFile(void) {                           /* (h,buf,n,&read,ovl) 
         got += (uint32_t)r;
     }
     if (pr) *pr = got;
+    if (hle_filetrace() > 1) {                                 /* HLE_FILETRACE=2: every read and seek */
+        fprintf(stderr, "[file] ReadFile(%08X, %u) at %lld: %u read:", A32(0), n, (long long)lseek(fd, 0, SEEK_CUR) - got, got);
+        for (uint32_t i = 0; i < got && i < 16; i++) fprintf(stderr, " %02X", buf[i]);
+        fprintf(stderr, "\n");
+    }
     RET(1, 5);                                           /* EOF is success with 0 read */
 }
 static void k_WriteFile(void) {                          /* (h,buf,n,&written,ovl) */
@@ -176,6 +222,7 @@ static void k_WriteFile(void) {                          /* (h,buf,n,&written,ov
         put += (uint32_t)r;
     }
     if (pw) *pw = put;
+    if (hle_filetrace() > 1) fprintf(stderr, "[file] WriteFile(%08X, %u): %u written\n", A32(0), n, put);
     RET(put == n ? 1u : 0u, 5);
 }
 static void k_SetFilePointer(void) {                     /* (h,dist,&distHigh,method) -> new pos */
@@ -187,6 +234,7 @@ static void k_SetFilePointer(void) {                     /* (h,dist,&distHigh,me
     if (r < 0) { hle_set_last_error(fd < 0 ? ERROR_INVALID_HANDLE : 131u /* NEGATIVE_SEEK */); RET(INVALID_HANDLE, 4); }
     if (hi) *hi = (uint32_t)((uint64_t)r >> 32);
     hle_set_last_error(0);
+    if (hle_filetrace() > 1) fprintf(stderr, "[file] SetFilePointer(%08X, %lld, %u) -> %lld\n", A32(0), (long long)dist, method, (long long)r);
     RET((uint32_t)r, 4);
 }
 static void k_SetEndOfFile(void) {
@@ -596,6 +644,15 @@ static void k_GetDiskFreeSpaceExA(void) {
 
 static void k_GetVolumeInformationA(void) {              /* (root, name, nameN, &serial, &maxComp, &flags, fs, fsN) */
     char *name = ASTR(1), *fs = ASTR(6);
+    const char *root = ASTR(0);
+    if (root && hle_cdrom_is(root[0]) && root[1] == ':') {   /* the CD: its own label and serial (cdrom.c) */
+        if (name && A32(2)) snprintf(name, A32(2), "%s", hle_cdrom_label());
+        if (A32(3)) MEM32(A32(3)) = hle_cdrom_serial();
+        if (A32(4)) MEM32(A32(4)) = 110;
+        if (A32(5)) MEM32(A32(5)) = 0x80000u | 0x4u | 0x2u;  /* read-only, Unicode (Joliet), case preserved */
+        if (fs && A32(7)) snprintf(fs, A32(7), "%s", "CDFS");
+        RET(1, 8);
+    }
     if (name && A32(2)) snprintf(name, A32(2), "%s", "HLE");
     if (A32(3)) MEM32(A32(3)) = 0x1234ABCDu;
     if (A32(4)) MEM32(A32(4)) = 255;
@@ -603,12 +660,13 @@ static void k_GetVolumeInformationA(void) {              /* (root, name, nameN, 
     if (fs && A32(7)) snprintf(fs, A32(7), "%s", "NTFS");
     RET(1, 8);
 }
-/* DRIVE_FIXED for a mapped drive (and Z:), DRIVE_NO_ROOT_DIR otherwise: so a
- * scan for a CD-ROM finds none. */
+/* DRIVE_CDROM for a mounted CD (cdrom.c), DRIVE_FIXED for a mapped drive (and
+ * Z:), DRIVE_NO_ROOT_DIR otherwise: so a scan for a CD-ROM finds the CD alone. */
 static void k_GetDriveTypeA(void) {
     const char *r = ASTR(0);
     char path[16], host[1024];
     if (!r || !*r) RET(3u, 1);
+    if (hle_cdrom_is(r[0])) RET(5u, 1);
     snprintf(path, sizeof path, "%c:\\", r[0]);
     RET(hle_host_path(path, host, sizeof host) && host[0] ? 3u : 1u, 1);
 }
@@ -868,6 +926,7 @@ const win32hle_shim win32hle_kernel32_ext[] = {
     { "GetFileAttributesA",         k_GetFileAttributesA },
     { "SetFileAttributesA",         k_SetFileAttributesA },
     { "CreateDirectoryA",           k_CreateDirectoryA },
+    { "CreateFileW",                k_CreateFileW },
     { "RemoveDirectoryA",           k_RemoveDirectoryA },
     { "DeleteFileA",                k_DeleteFileA },
     { "MoveFileA",                  k_MoveFileA },

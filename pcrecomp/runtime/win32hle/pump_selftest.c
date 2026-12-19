@@ -49,8 +49,23 @@ static void guest_msgloop(void) {
     eax = 0;
 }
 
-const recomp_dispatch_entry_t recomp_dispatch_table[] = { { ENTRY_VA, guest_msgloop } };
-const uint32_t recomp_dispatch_count = 1;
+/* MapVirtualKeyA(vk, MAPVK_VK_TO_CHAR), as a game maps its shortcut keys:
+ * a letter's capital whatever Caps Lock says, a digit, Space. */
+#define ENTRY_VA2  0x00402000u
+static uint32_t VA_MapVirtualKeyA, g_map[4];
+static void guest_mapkeys(void) {
+    GUEST_PROLOGUE(ENTRY_VA2);
+    static const uint32_t vks[4] = { 'C', 'S', '7', 0x20 };
+    for (int i = 0; i < 4; i++) {
+        PUSH32(esp, 2); PUSH32(esp, vks[i]);
+        RECOMP_ICALL(VA_MapVirtualKeyA);
+        g_map[i] = eax;
+    }
+    eax = 0;
+}
+
+const recomp_dispatch_entry_t recomp_dispatch_table[] = { { ENTRY_VA, guest_msgloop }, { ENTRY_VA2, guest_mapkeys } };
+const uint32_t recomp_dispatch_count = 2;
 
 int main(void) {
     win32hle_register(win32hle_user32);
@@ -66,6 +81,14 @@ int main(void) {
 
     ok("loop pumped the hook until messages arrived", g_pump_calls == 2);
     ok("loop saw exactly one WM_KEYDOWN", g_keydowns == 1);
+
+    VA_MapVirtualKeyA = hle_resolve("MapVirtualKeyA");
+    hle_input_key_state(0x14, 0);                     /* Caps Lock off */
+    mach_enter();
+    guest_mapkeys();
+    mach_leave();
+    ok("MapVirtualKeyA(vk, 2): capitals, a digit, Space",
+       g_map[0] == 'C' && g_map[1] == 'S' && g_map[2] == '7' && g_map[3] == ' ');
 
     if (fails == 0) printf("pump_selftest: all checks passed\n");
     return fails != 0;

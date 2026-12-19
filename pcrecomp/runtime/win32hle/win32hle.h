@@ -113,8 +113,15 @@ typedef struct { const char *name; recomp_func_t fn; } win32hle_shim;
  * (kernel32, user32, gdi32, ... each export one). Returns the count added. */
 int  win32hle_register(const win32hle_shim *shims);
 
-/* Synthetic VA for a registered shim, or 0 if unknown. */
+/* Synthetic VA for a registered shim, or 0 if unknown. A data import's name
+ * gives its variable's address instead. */
 uint32_t hle_resolve(const char *name);
+
+/* A data import (a DLL's exported variable, msvcr120's _acmdln): the IAT
+ * slot gets the address get() returns, the guest variable itself. get runs at
+ * bind time, when guest memory is up, and should hand out the same address
+ * every time. */
+void win32hle_register_data(const char *name, uint32_t (*get)(void));
 
 /* Like hle_resolve, but registers a self-naming "unimplemented" stub for an
  * unknown name and returns its VA (used as the resolver for a permissive bind,
@@ -152,6 +159,8 @@ void hle_tsc_calibrate(void);
  * machine lock around the call; nests, so a shim may call it while itself
  * running inside the lifted model. */
 uint32_t hle_call_guest(uint32_t va, int nargs, const uint32_t *args);
+/* The same for a thiscall method: `this` in ecx, the rest on the stack. */
+uint32_t hle_call_guest_this(uint32_t va, uint32_t self, int nargs, const uint32_t *args);
 
 /* ---- the machine lock ----
  * One lock serialises the global register file. A thread holds it while
@@ -242,11 +251,43 @@ int      hle_handle_type(uint32_t h);
 int      hle_handle_close(uint32_t h);                /* 1 if it was a handle */
 void     hle_handle_set_closer(int type, void (*fn)(void *));
 
+/* ---- Miles (mss.c) ----
+ * hle_mss_waveout_only: AIL_waveOutOpen fails unless the game has asked for
+ * waveOut (DIG_USE_WAVEOUT), as on a machine without DirectSound. For a game
+ * whose own code reaches into Miles' DirectSound driver (Commandos does, in
+ * that mode only), so that it takes its waveOut path, all public API. */
+extern int hle_mss_waveout_only;
+
+/* ---- a CD in the drive (cdrom.c) ----
+ * A disc folder (tools/macport/disc.py) mounted as a CD-ROM drive: kernel32
+ * reports the letter as DRIVE_CDROM with the disc's label and serial, and the
+ * audio tracks play from the image (runtime/cdda) into the host's sound.
+ * Positions are ms from sector 0; a track's range from hle_cd_track_ms. */
+int         hle_cdrom_mount(char letter, const char *disc_dir);   /* 0: no disc.json there */
+int         hle_cdrom_is(char letter);
+char        hle_cdrom_letter(void);                                /* 0: no CD */
+const char *hle_cdrom_label(void);
+uint32_t    hle_cdrom_serial(void);
+int         hle_cd_tracks(void);                                   /* 0: no audio */
+int         hle_cd_track_audio(int track);
+int         hle_cd_track_ms(int track, uint32_t *start_ms, uint32_t *end_ms);
+void        hle_cd_play_ms(uint32_t from_ms, uint32_t to_ms);
+void        hle_cd_stop(void);
+void        hle_cd_resume(void);
+int         hle_cd_playing(void);
+uint32_t    hle_cd_position_ms(void);
+void        hle_cd_volume(float gain);                             /* 0..1 */
+
 /* ---- paths (hle_path.c) ----
  * Guest (Windows) paths to host paths: drive letters map to host directories
  * (Z: is /), either slash separates, and components match without case.
  * hle_host_path returns 1 when the path exists. */
 void hle_set_drive(char letter, const char *host_root);
+/* The guest's user profile: My Documents and the other shell folders
+ * (SHGetFolderPathA), under host_dir, seen as drive U:. apphost sets it to
+ * <write folder>/User. */
+void hle_set_profile(const char *host_dir);
+int  hle_profile_ready(void);                 /* U: made and mapped (1), as a shell folder asks */
 int  hle_host_path(const char *guest, char *out, size_t n);
 /* A mod's folder over the game's: reads look in overlay first, writes go
  * there, directory listings show both (hle_path.c). NULL turns it off. */
@@ -268,6 +309,9 @@ int   hle_thread_done(uint32_t h);                 /* a CreateThread handle's th
 uint32_t hle_thread_id_new(void);                  /* an id for a thread about to start (CreateThread's) */
 void     hle_thread_id_adopt(uint32_t tid);        /* that thread, first thing: this is its id */
 uint32_t hle_ticks_ms(void);                       /* GetTickCount */
+void hle_sleep_us(uint64_t us);                    /* sleep, and wake on time (macOS: no timer coalescing) */
+void hle_pace_vblank(void);                         /* HLE_PACETRACE: a wait for the vertical blank */
+unsigned hle_dd_seq(void);                          /* bumped when the primary may have changed */
 void *hle_alloc(uint32_t n);                       /* a zeroed heap block (HeapFree-able), in guest memory */
 void  hle_free(void *p);
 void  hle_enter_cs(uint32_t cs);                   /* a guest CRITICAL_SECTION */
@@ -325,6 +369,7 @@ extern const win32hle_shim win32hle_dinput[];         /* DirectInput: the system
 /* The primary surface, for a presenter: 0 until there is one. seq changes
  * when its pixels or palette may have. */
 int  hle_dd_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, const uint32_t **palette, unsigned *seq);
+uint32_t hle_dd_new_surface(int w, int h, int bpp);   /* an offscreen surface object; bpp 0: the display's */
 void hle_dd_mode(int *w, int *h, int *bpp);
 extern void (*hle_dd_primary_hook)(void);            /* the primary's pixels or palette changed (a blit, an Unlock, a Flip) */
 int  hle_dd_flipping(void);                          /* 1 inside that hook for a Flip: a frame to show, each one */
@@ -337,6 +382,7 @@ int  hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r);   /* a buffer
 extern uint32_t (*hle_dd_surface_qi_hook)(uint32_t surface, const uint8_t *iid);
 /* The same for IDirectDraw::QueryInterface (IDirect3D3, say). */
 extern uint32_t (*hle_dd_qi_hook)(const uint8_t *iid);
+void hle_amstream_register_com(void);                /* CoCreateInstance(CLSID_AMMultiMediaStream): movies (amstream.c) */
 void hle_dsound_register_com(void);                  /* CoCreateInstance(CLSID_DirectSound) (recomp_host_init) */
 /* A host's own sound (a movie's), mixed with the game's buffers: interleaved
  * s16 pushed at its own rate. */
@@ -348,6 +394,41 @@ void hle_audio_stream_close(int id);
 int  hle_file_fd(uint32_t handle);                    /* a file HANDLE's descriptor, or -1 */
 extern const win32hle_shim win32hle_mss[];            /* Miles: file helpers, an MP3 ASI codec on ffmpeg (mss.c) */
 extern const win32hle_shim win32hle_bink[];           /* binkw32 on ffmpeg (bink.c; stubs without HLE_WITH_FFMPEG) */
+/* The Visual C++ 2013 runtime a game links dynamically (msvcr120.dll,
+ * msvcp120.dll): the C library on the host's, files through the drive
+ * mapping, the std::thread and mutex primitives on pthreads (msvcrt.c,
+ * msvcp.c). hle_crt_register adds the data imports (_acmdln, _fmode, ...). */
+extern const win32hle_shim win32hle_msvcrt[];
+extern const win32hle_shim win32hle_msvcp[];
+void hle_crt_register(void);
+/* printf from guest memory (the format and its arguments at args), as
+ * msvcrt's printf would: a malloc'd host string, its length in *len */
+char *hle_crt_format(uint32_t fmt, uint32_t args, int *len);
+const char *hle_command_line(void);                    /* GetCommandLineA's string (kernel32.c) */
+/* An SDL2 game (SDL2.dll) on the host's SDL2, and its OpenGL (opengl32.dll,
+ * wglGetProcAddress) on the host's (sdl2.c, opengl.c). The game opens its own
+ * window; these hooks let a host's presenter stand between the game and it. */
+extern const win32hle_shim win32hle_sdl2[];
+extern const win32hle_shim win32hle_opengl[];    /* the calls a straight marshalling gets wrong */
+extern const win32hle_shim win32hle_glthunks[];  /* one per entry point (glthunks.c, generated) */
+void hle_gl_thunk_resolve(void *(*get)(const char *));
+struct SDL_Window;
+union SDL_Event;
+extern void (*hle_sdl_context_hook)(struct SDL_Window *w);          /* a GL context was made (it is current) */
+extern int  (*hle_sdl_swap_hook)(struct SDL_Window *w);             /* nonzero: the hook swapped */
+extern void (*hle_sdl_window_size_hook)(struct SDL_Window *w, int *width, int *height);   /* what SDL_GetWindowSize says */
+extern int  (*hle_sdl_event_hook)(union SDL_Event *e);              /* each event for the game: 0 drops it */
+extern uint32_t (*hle_sdl_create_window_hook)(int *x, int *y, int *w, int *h, uint32_t flags);   /* a window's flags */
+extern int (*hle_sdl_fullscreen_hook)(struct SDL_Window *w, uint32_t flags);   /* nonzero: the hook set the window's mode */
+struct SDL_Window *hle_sdl_window(uint32_t handle);                 /* the host window behind a guest handle */
+struct SDL_Window *hle_sdl_main_window(void);                       /* the game's first window, or NULL */
+int  hle_sdl_active(void);                                          /* the game has made an SDL window */
+void hle_sdl_push_key(int down, int sdl_scancode);                  /* input a test script gives the game */
+void hle_sdl_push_mouse(int kind, int x, int y);                    /* 0 move, 1 left down, 2 left up: window coordinates; 3 moved by x,y */
+void hle_gl_load(void);                                              /* the host's GL entry points (a context is current) */
+/* glBindFramebuffer's framebuffer, as the host binds it: a presenter puts the
+ * game's default framebuffer (0) on its own. */
+extern uint32_t (*hle_gl_framebuffer_hook)(uint32_t target, uint32_t fb);
 /* The SDL2 display and input for a DirectDraw game (screen.c): installs
  * itself as the pump hook. headless: no window (a script drives input). */
 int  hle_screen_open(const char *title, int fullscreen, int headless);

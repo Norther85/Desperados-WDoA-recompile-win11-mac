@@ -33,3 +33,4 @@ Thumbs.db
 *.stamp
 desperados_recomp.ini
 log.txt
+.DS_Store

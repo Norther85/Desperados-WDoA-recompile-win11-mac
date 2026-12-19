@@ -21,6 +21,11 @@ int recomp_host_boot(const char *path);
  * title: run, see the import it reached, implement it, repeat. */
 int recomp_host_boot_permissive(const char *path);
 
+/* Like recomp_host_boot, with the host's own resolver: a name to a shim VA,
+ * 0 for none (apphost.c logs each miss, then hands out a naming stub). Returns
+ * 0 when the image is mapped, whatever the resolver said. */
+int recomp_host_boot_with(const char *path, uint32_t (*resolve)(const char *));
+
 /* Call the mapped image's entry point as lifted code (CRT startup ->
  * WinMain -> the game's message loop). Returns the guest's exit code if the
  * entry returns; a real CRT exits through ExitProcess and never comes back. */

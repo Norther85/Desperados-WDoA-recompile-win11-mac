@@ -93,6 +93,10 @@ static void k_SetHandleCount(void){ RET(A32(0), 1); }
 /* --- codepages --- */
 static void k_GetACP(void)  { RET(1252u, 0); }     /* Windows-1252 */
 static void k_GetOEMCP(void){ RET(437u, 0); }
+/* No console here: the CRT asks for its code pages only when GetConsoleMode
+ * says a handle is one, which it never does. */
+static void k_GetConsoleCP(void) { RET(437u, 0); }
+static void k_IsDebuggerPresent(void) { RET(0, 0); }
 static void k_IsValidCodePage(void) { uint32_t cp = A32(0); RET(cp == 1252u || cp == 437u || cp == 0u || cp == 1u, 1); }
 static void k_GetCPInfo(void) {                    /* (cp, &CPINFO) */
     uint8_t *ci = (uint8_t *)APTR(1);
@@ -279,6 +283,9 @@ static void k_GetLocaleInfoA(void) {               /* (lcid, type, buf, n) */
 static void k_GetUserDefaultLCID(void)   { RET(0x0409u, 0); }
 static void k_GetSystemDefaultLCID(void) { RET(0x0409u, 0); }
 static void k_GetUserDefaultLangID(void) { RET(0x0409u, 0); }
+static void k_GetSystemDefaultLangID(void) { RET(0x0409u, 0); }
+static void k_GetUILanguage(void) { RET(0x0409u, 0); }   /* GetSystemDefaultUILanguage, GetUserDefaultUILanguage */
+static void k_DebugBreak(void) { fprintf(stderr, "[win32hle] DebugBreak from guest 0x%08X: ignored\n", g_cur_func); RETV(0); }
 static void k_GetThreadLocale(void)      { RET(0x0409u, 0); }
 static void k_IsValidLocale(void)        { RET(A32(0) == 0x0409u || A32(0) == 0x0400u || A32(0) == 0x0800u ? 1u : 0u, 2); }
 /* EnumSystemLocalesA(proc, flags): the one locale, to the guest's callback. */
@@ -457,11 +464,14 @@ static void k_GetSystemInfo(void) {                /* SYSTEM_INFO, 36 bytes */
     }
     RETV(1);
 }
-static void k_GetLogicalDriveStringsA(void) {          /* (n, buf): "C:\" "Z:\" */
-    static const char s[] = "C:\\\0Z:\\\0";
-    if (A32(0) < sizeof s) RET((uint32_t)sizeof s, 2);
-    memcpy(APTR(1), s, sizeof s);
-    RET((uint32_t)sizeof s - 1, 2);
+static void k_GetLogicalDriveStringsA(void) {          /* (n, buf): "C:\" [the CD] "Z:\" */
+    char s[16] = "C:\\";
+    size_t k = 4;
+    if (hle_cdrom_letter()) s[k++] = hle_cdrom_letter(), s[k++] = ':', s[k++] = '\\', s[k++] = 0;
+    memcpy(s + k, "Z:\\\0", 5), k += 4;                      /* the list ends with an empty string */
+    if (A32(0) < k + 1) RET((uint32_t)(k + 1), 2);
+    memcpy(APTR(1), s, k + 1);
+    RET((uint32_t)k, 2);
 }
 static void k_GetTempFileNameA(void) {                   /* (dir, prefix, unique, out) */
     static unsigned n;
@@ -469,7 +479,10 @@ static void k_GetTempFileNameA(void) {                   /* (dir, prefix, unique
     snprintf(ASTR(3), 260, "%s\\%.3s%04X.TMP", ASTR(0) ? ASTR(0) : ".", ASTR(1) ? ASTR(1) : "", u);
     RET(u, 4);
 }
-static void k_GetLogicalDrives(void){ RET(0x4u | (1u << 25), 0); } /* C: and Z: */
+static void k_GetLogicalDrives(void) {                  /* C:, Z: and a mounted CD */
+    char cd = hle_cdrom_letter();
+    RET(0x4u | (1u << 25) | (cd ? 1u << (cd - 'A') : 0u), 0);
+}
 static void k_GetWindowsDirectoryA(void) { snprintf(ASTR(0), A32(1), "C:\\WINDOWS"); RET(10, 2); }
 static void k_GetSystemDirectoryA(void)  { snprintf(ASTR(0), A32(1), "C:\\WINDOWS\\SYSTEM32"); RET(19, 2); }
 static void k_GetTempPathA(void) { snprintf(ASTR(1), A32(0), "C:\\WINDOWS\\TEMP\\"); RET(16, 2); }
@@ -480,8 +493,8 @@ static void k_SetUnhandledExceptionFilter(void) { RET(0, 1); }
 static void k_UnhandledExceptionFilter(void)    { RET(0, 1); }  /* EXCEPTION_CONTINUE_SEARCH */
 static void k_RtlUnwind(void)      { RETV(4); }                 /* no guest SEH unwinding yet */
 static void k_RaiseException(void) {
-    fprintf(stderr, "[win32hle] RaiseException(0x%08X) from guest 0x%08X: guest exceptions are not handled\n",
-            A32(0), g_cur_func);
+    fprintf(stderr, "[win32hle] RaiseException(0x%08X) from guest 0x%08X: guest exceptions are not handled%s\n",
+            A32(0), g_cur_func, A32(0) == 0xE06D7363u ? " (a C++ throw: port native32/eh32.c's dispatch, eh.c)" : "");
     hle_exit(3);
 }
 static void k_LoadModule(void)    { RET(2u, 2); }               /* file not found */
@@ -492,6 +505,9 @@ const win32hle_shim win32hle_kernel32_crt[] = {
     { "SetHandleCount",               k_SetHandleCount },
     { "GetACP",                       k_GetACP },
     { "GetOEMCP",                     k_GetOEMCP },
+    { "GetConsoleCP",                 k_GetConsoleCP },
+    { "GetConsoleOutputCP",           k_GetConsoleCP },
+    { "IsDebuggerPresent",            k_IsDebuggerPresent },
     { "IsValidCodePage",              k_IsValidCodePage },
     { "GetCPInfo",                    k_GetCPInfo },
     { "GetStringTypeA",               k_GetStringTypeA },
@@ -506,6 +522,10 @@ const win32hle_shim win32hle_kernel32_crt[] = {
     { "GetUserDefaultLCID",           k_GetUserDefaultLCID },
     { "GetSystemDefaultLCID",         k_GetSystemDefaultLCID },
     { "GetUserDefaultLangID",         k_GetUserDefaultLangID },
+    { "GetSystemDefaultLangID",       k_GetSystemDefaultLangID },
+    { "GetSystemDefaultUILanguage",   k_GetUILanguage },
+    { "GetUserDefaultUILanguage",     k_GetUILanguage },
+    { "DebugBreak",                   k_DebugBreak },
     { "GetThreadLocale",              k_GetThreadLocale },
     { "IsValidLocale",                k_IsValidLocale },
     { "EnumSystemLocalesA",           k_EnumSystemLocalesA },

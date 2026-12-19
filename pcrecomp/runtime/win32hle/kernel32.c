@@ -20,8 +20,10 @@
 #include <sched.h>
 #include <sys/stat.h>
 #include "win32hle.h"
+#include <errno.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>   /* _NSGetExecutablePath */
+#include <sys/event.h>     /* hle_sleep_us's timer */
 #endif
 
 #define HEAP_ZERO_MEMORY            0x00000008u
@@ -84,8 +86,7 @@ void hle_exit(int code) {
     static volatile int once;
     if (__sync_lock_test_and_set(&once, 1)) HLE_LEAVE(code);
     if (hle_on_exit) hle_on_exit(code);
-    fflush(stdout);
-    fflush(stderr);
+    fflush(NULL);                                       /* every stream: msvcrt.c's files too */
     HLE_LEAVE(code);
 }
 
@@ -96,6 +97,20 @@ static void k_GetCommandLineA(void) {
     static const char *copied_from;
     static uint32_t va;
     if (copied_from != g_cmdline) va = hle_guest_strdup(g_cmdline), copied_from = g_cmdline;
+    RET(va, 0);
+}
+const char *hle_command_line(void) { return g_cmdline; }
+/* The same line in UTF-16 (SDL2main's WinMain reads it so), widened from
+ * Windows-1252's Latin-1 half: what a command line here holds. */
+static void k_GetCommandLineW(void) {
+    static const char *copied_from;
+    static uint32_t va;
+    if (copied_from != g_cmdline) {
+        size_t n = strlen(g_cmdline);
+        uint16_t *w = (uint16_t *)hle_heap_alloc((uint32_t)(n + 1) * 2, 0);
+        for (size_t i = 0; i <= n; i++) w[i] = (uint8_t)g_cmdline[i];
+        va = hle_va(w), copied_from = g_cmdline;
+    }
     RET(va, 0);
 }
 static void k_GetCurrentProcess(void)   { RET(0xFFFFFFFFu, 0); }        /* pseudo-handle */
@@ -293,6 +308,80 @@ static void k_QueryPerformanceCounter(void) {
  * thread kept handing it over. From the fourth Sleep(0) in a row, each less
  * than 2 ms after the last, it sleeps a millisecond instead: a thousand polls
  * a second. HLE_SLEEP0=yield keeps every Sleep(0) a yield. */
+/* Sleep us microseconds, and wake on time. macOS may wake a sleeping thread
+ * late to save power (timer coalescing): a game thread on a Mac mini woke 3.6
+ * to 4.8 ms late from every Sleep, the most the kernel allows at its tier
+ * (5 ms), whatever the thread's QoS, and Commandos, which sleeps out a frame
+ * of 50 ms, ran 18.5 frames a second for its 20. A kqueue timer marked
+ * critical is exempt (0.03 ms late). Each thread has its own kqueue, closed
+ * when the thread ends. Elsewhere nanosleep is on time. */
+#ifdef __APPLE__
+static pthread_key_t g_kq_key;
+static pthread_once_t g_kq_once = PTHREAD_ONCE_INIT;
+static void kq_close(void *p) { close((int)(intptr_t)p - 1); }
+static void kq_key_make(void) { pthread_key_create(&g_kq_key, kq_close); }
+#endif
+void hle_sleep_us(uint64_t us) {
+    if (!us) return;
+#ifdef __APPLE__
+    pthread_once(&g_kq_once, kq_key_make);
+    int kq = (int)(intptr_t)pthread_getspecific(g_kq_key) - 1;     /* stored as fd + 1: 0 is none */
+    if (kq < 0 && (kq = kqueue()) >= 0) pthread_setspecific(g_kq_key, (void *)(intptr_t)(kq + 1));
+    if (kq >= 0) {
+        struct kevent64_s ev, out;
+        EV_SET64(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_USECONDS | NOTE_CRITICAL, (int64_t)us, 0, 0, 0);
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (kevent64(kq, &ev, 1, &out, 1, 0, NULL) == 1) return;
+        /* A signal broke the wait: take the timer back (or it would end the
+         * next one at once) and sleep out the rest. */
+        EV_SET64(&ev, 1, EVFILT_TIMER, EV_DELETE, 0, 0, 0, 0, 0);
+        kevent64(kq, &ev, 1, NULL, 0, 0, NULL);
+        struct timespec t1;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        uint64_t gone = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000u + (uint64_t)((t1.tv_nsec - t0.tv_nsec) / 1000);
+        if (gone >= us) return;
+        us -= gone;
+    }
+#endif
+    struct timespec ts = { (time_t)(us / 1000000u), (long)(us % 1000000u) * 1000L };
+    while (nanosleep(&ts, &ts) && errno == EINTR) {}
+}
+
+/* HLE_PACETRACE: how a game holds its frames back, every 5 s and for each
+ * thread: its Sleeps (how many a second, how long it asked for, how much
+ * longer they took: the host's sleep late, and the wait to have the machine
+ * back from the game's other threads; and how far apart they came: one a
+ * frame for a game that sleeps out each frame, so that is its frame rate) and
+ * its waits for the vertical blank. */
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+static int pace_on(void) { static int on = -1; if (on < 0) on = getenv("HLE_PACETRACE") != NULL; return on; }
+static void pace_note(int vblank, uint32_t ms, uint64_t t0, uint64_t t1, uint64_t t2) {
+    static __thread uint64_t first, prev, gaps, asked, late, back;
+    static __thread unsigned sleeps, vblanks, n_gaps, seq0;
+    if (vblank) vblanks++;
+    else {
+        if (prev && t0 - prev < 1000000u) gaps += t0 - prev, n_gaps++;
+        prev = t0, sleeps++, asked += ms;
+        late += t1 - t0 > ms * 1000u ? t1 - t0 - ms * 1000u : 0, back += t2 - t1;
+    }
+    if (!first) first = t0, seq0 = hle_dd_seq();
+    else if (t0 - first >= 5000000u) {
+        double secs = (double)(t0 - first) / 1e6;
+        fprintf(stderr, "[pace] thread %p: %.1f Sleeps/s asking %.1f ms (+%.2f ms late, +%.2f ms to have the machine back), "
+                "%.1f ms apart (%.1f a second); %.1f vblank waits/s; the screen changed %.1f times/s\n",
+                (void *)pthread_self(), sleeps / secs, sleeps ? (double)asked / sleeps : 0.0,
+                sleeps ? late / 1000.0 / sleeps : 0.0, sleeps ? back / 1000.0 / sleeps : 0.0,
+                n_gaps ? gaps / 1000.0 / n_gaps : 0.0, n_gaps && gaps ? 1e6 * n_gaps / (double)gaps : 0.0, vblanks / secs,
+                (hle_dd_seq() - seq0) / secs);
+        first = t0, sleeps = vblanks = n_gaps = 0, asked = gaps = late = back = 0, seq0 = hle_dd_seq();
+    }
+}
+void hle_pace_vblank(void) { if (pace_on()) { uint64_t t = now_us(); pace_note(1, 0, t, t, t); } }
 static void guest_sleep(uint32_t ms) {
     static int yield_only = -1;
     static __thread uint64_t last_us;
@@ -306,9 +395,12 @@ static void guest_sleep(uint32_t ms) {
         last_us = now;
         if (run >= 4 && !yield_only) ms = 1;
     }
+    uint64_t t0 = pace_on() ? now_us() : 0, t1 = 0;
     hle_block_begin();
-    if (ms) usleep(ms * 1000u); else sched_yield();
+    if (ms) hle_sleep_us(ms * 1000ull); else sched_yield();
+    if (t0) t1 = now_us();
     hle_block_end();
+    if (t0) pace_note(0, ms, t0, t1, now_us());
 }
 static void k_Sleep(void) { guest_sleep(A32(0)); RETV(1); }
 static void k_SleepEx(void) { guest_sleep(A32(0)); RET(0, 2); }
@@ -331,6 +423,16 @@ static void k_GetStartupInfoA(void) { uint32_t si = A32(0); if (si) { memset(hle
 #define CS_REC(cs)   MEM32((cs) + 8)
 #define CS_OWNER(cs) MEM32((cs) + 12)
 static void k_InitializeCriticalSection(void) { uint32_t cs = A32(0); if (cs) memset(hle_ptr(cs), 0, 24), MEM32(cs + 4) = 0xFFFFFFFFu; RETV(1); }
+/* What the VS2005 CRT looks up with GetProcAddress at start-up: pointers kept
+ * "encoded" (as they are: there is nothing here to guard them from), and a
+ * critical section with a spin count (moot). Fls* stay unanswered, so the CRT
+ * keeps its per-thread data with Tls*, as it does on Windows XP. */
+static void k_EncodePointer(void) { RET(A32(0), 1); }
+static void k_InitializeCriticalSectionAndSpinCount(void) {
+    uint32_t cs = A32(0);
+    if (cs) memset(hle_ptr(cs), 0, 24), MEM32(cs + 4) = 0xFFFFFFFFu;
+    RET(1, 2);
+}
 static void k_DeleteCriticalSection(void) { RETV(1); }
 void hle_enter_cs(uint32_t cs) {
     uint32_t me = hle_thread_id();
@@ -530,6 +632,17 @@ static void k_WriteConsoleA(void) {                      /* (h, buf, n, &written
     if (A32(3)) MEM32(A32(3)) = A32(2);
     RET(1, 5);
 }
+static void k_WriteConsoleW(void) {                      /* (h, buf, n UTF-16 units, &written, reserved) */
+    const uint16_t *w = (const uint16_t *)APTR(1);
+    for (uint32_t i = 0; w && i < A32(2); i++) {         /* to stderr as UTF-8 */
+        uint32_t c = w[i];
+        if (c < 0x80) fputc((int)c, stderr);
+        else if (c < 0x800) fputc((int)(0xC0 | c >> 6), stderr), fputc((int)(0x80 | (c & 0x3F)), stderr);
+        else fputc((int)(0xE0 | c >> 12), stderr), fputc((int)(0x80 | (c >> 6 & 0x3F)), stderr), fputc((int)(0x80 | (c & 0x3F)), stderr);
+    }
+    if (A32(3)) MEM32(A32(3)) = A32(2);
+    RET(1, 5);
+}
 
 /* Atoms: MFC interns its window-class names as global atoms very early in
  * startup. A small intern table numbered from 0xC000 (the Win32 app-atom
@@ -586,6 +699,7 @@ const win32hle_shim win32hle_kernel32[] = {
     { "GlobalGetAtomNameA", k_GlobalGetAtomNameA },
     { "GetProcessHeap",     k_GetProcessHeap },
     { "GetCommandLineA",    k_GetCommandLineA },
+    { "GetCommandLineW",    k_GetCommandLineW },
     { "GetCurrentProcess",  k_GetCurrentProcess },
     { "GetCurrentProcessId",k_GetCurrentProcessId },
     { "GetCurrentThreadId", k_GetCurrentThreadId },
@@ -645,6 +759,8 @@ const win32hle_shim win32hle_kernel32[] = {
     { "lstrcmpiA",          k_lstrcmpiA },
     { "GetStartupInfoA",    k_GetStartupInfoA },
     { "InitializeCriticalSection", k_InitializeCriticalSection },
+    { "InitializeCriticalSectionAndSpinCount", k_InitializeCriticalSectionAndSpinCount },
+    { "EncodePointer", k_EncodePointer }, { "DecodePointer", k_EncodePointer },
     { "DeleteCriticalSection",     k_DeleteCriticalSection },
     { "EnterCriticalSection",      k_EnterCriticalSection },
     { "LeaveCriticalSection",      k_LeaveCriticalSection },
@@ -679,6 +795,7 @@ const win32hle_shim win32hle_kernel32[] = {
     { "PeekConsoleInputA",  k_fail_4 },
     { "ReadConsoleInputA",  k_fail_4 },
     { "WriteConsoleA",      k_WriteConsoleA },
+    { "WriteConsoleW",      k_WriteConsoleW },
     { "SetupComm",          k_fail_3 },
     { "PurgeComm",          k_fail_2 },
     { "ClearCommBreak",     k_fail_1 },

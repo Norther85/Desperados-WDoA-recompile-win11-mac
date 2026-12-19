@@ -249,6 +249,7 @@ int hle_overlay_of(const char *host, char *out, size_t n) {
 int hle_host_path_for_write(const char *guest, char *out, size_t n, int keep) {
     int exists = hle_host_path(guest, out, n);
     char ov[1024];
+    if (!out[0]) return 0;                                 /* a drive that is not there */
     if (hle_overlay_of(out, ov, sizeof ov) < 0) return exists;
     for (char *s = ov + strlen(g_overlay); *s && (s = strchr(s + 1, '/')); ) {   /* mkdir -p its directory */
         *s = 0;
@@ -274,11 +275,12 @@ int hle_host_path(const char *guest, char *out, size_t n) {
     int exists = host_path_plain(guest, out, n);
     char ov[1024];
     struct stat st;
-    /* A file only: a directory stays the game's (the cwd is set through here,
-     * and FindFirstFileA lists both) */
+    /* A file, or a directory the game does not have (one a save made): a
+     * directory both have stays the game's (the cwd is set through here, and
+     * FindFirstFileA lists both) */
     int is_dir = 0;
     (void)st;
-    if (g_overlay && hle_overlay_of(out, ov, sizeof ov) == 1 && cached_stat(ov, &is_dir) && !is_dir) {
+    if (g_overlay && out[0] && hle_overlay_of(out, ov, sizeof ov) == 1 && cached_stat(ov, &is_dir) && (!is_dir || !exists)) {
         snprintf(out, n, "%s", ov);
         return 1;
     }

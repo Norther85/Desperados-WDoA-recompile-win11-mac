@@ -751,25 +751,41 @@ static uint8_t *text_ink(const font_t *f, TTF_Font *t, const char *buf, int n, i
     return ink;
 }
 
+static void text_out(uint32_t hdc, int32_t x0, int32_t y0, const char *text, int n);
+static void rectfill(dc_t *d, int l, int t, int r, int b, uint32_t cr);
 static void g_TextOutA(void) {                           /* (hdc, x, y, text, n) */
+    text_out(A32(0), (int32_t)A32(1), (int32_t)A32(2), (const char *)APTR(3), (int)A32(4));
+    RET(1, 5);
+}
+/* (hdc, x, y, options, &rect, text, n, &dx): the rectangle is filled with the
+ * background colour under ETO_OPAQUE; ETO_CLIPPED and the spacing are not kept. */
+static void g_ExtTextOutA(void) {
     dc_t *d = DC(A32(0));
-    int n = (int)A32(4);
-    if (!d || !d->px || n <= 0 || (d->bpp != 16 && d->bpp != 32)) RET(1, 5);
+    if (d && (A32(3) & 2u) && A32(4)) {                  /* ETO_OPAQUE */
+        uint32_t rc = A32(4);
+        rectfill(d, (int)MEM32(rc), (int)MEM32(rc + 4), (int)MEM32(rc + 8), (int)MEM32(rc + 12), d->bk);
+    }
+    if (A32(5) && (int)A32(6) > 0) text_out(A32(0), (int32_t)A32(1), (int32_t)A32(2), (const char *)APTR(5), (int)A32(6));
+    RET(1, 8);
+}
+static void text_out(uint32_t hdc, int32_t x0, int32_t y0, const char *text, int n) {
+    dc_t *d = DC(hdc);
+    if (!d || !d->px || n <= 0 || (d->bpp != 16 && d->bpp != 32)) return;
     font_t *f = FONT(d->font);
     TTF_Font *t = ttf_of(f);
-    if (!t) RET(1, 5);
+    if (!t) return;
     char buf[1024];
     if (n >= (int)sizeof buf) n = sizeof buf - 1;
-    memcpy(buf, APTR(3), (size_t)n), buf[n] = 0;
+    memcpy(buf, text, (size_t)n), buf[n] = 0;
     int iw, ih;
     uint8_t *ink = text_ink(f, t, buf, n, &iw, &ih);
-    if (!ink) RET(1, 5);
+    if (!ink) return;
     float sx = hscale(f, t);
     if (sx != 1.0f) {
         int nw = scaled(iw, sx);
         ink = ink_scale(ink, iw, ih, nw), iw = nw < 1 ? 1 : nw;
     }
-    int x = (int)A32(1) - d->wox + d->vox, y = (int)A32(2) - d->woy + d->voy;
+    int x = x0 - d->wox + d->vox, y = y0 - d->woy + d->voy;
     if ((d->align & 6) == 6) x -= iw / 2;                /* TA_CENTER */
     else if (d->align & 2) x -= iw;                      /* TA_RIGHT */
     if ((d->align & 24) == 24) y -= TTF_FontAscent(t);   /* TA_BASELINE */
@@ -786,7 +802,7 @@ static void g_TextOutA(void) {                           /* (hdc, x, y, text, n)
         }
     }
     free(ink);
-    RET(1, 5);
+    return;
 }
 
 /* ---- drawing ---- */
@@ -906,6 +922,6 @@ const win32hle_shim win32hle_gdidc[] = {
     { "GetBkMode", g_GetBkMode }, { "SetViewportOrgEx", g_SetViewportOrgEx }, { "SetWindowOrgEx", g_SetWindowOrgEx },
     { "DPtoLP", g_DPtoLP }, { "SetGraphicsMode", g_SetGraphicsMode }, { "ModifyWorldTransform", g_ModifyWorldTransform },
     { "GetTextExtentPoint32A", g_GetTextExtentPoint32A }, { "GetTextExtentPointA", g_GetTextExtentPoint32A },
-    { "GetTextMetricsA", g_GetTextMetricsA }, { "TextOutA", g_TextOutA },
+    { "GetTextMetricsA", g_GetTextMetricsA }, { "TextOutA", g_TextOutA }, { "ExtTextOutA", g_ExtTextOutA },
     { 0, 0 }
 };

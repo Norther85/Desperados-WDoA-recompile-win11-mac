@@ -273,11 +273,8 @@ static void pace(void) {
         if (now < due && due - now < (uint64_t)freq) {
             hle_block_begin();
             uint64_t spin = (uint64_t)(0.0002 * freq);   /* sleep to 0.2 ms short, then spin: sleeps overshoot */
-            if (due - now > spin) {
-                double s = (double)(due - now - spin) / freq;
-                struct timespec ts = { (time_t)s, (long)((s - (double)(time_t)s) * 1e9) };
-                nanosleep(&ts, NULL);
-            }
+            if (due - now > spin)                          /* on time: see hle_sleep_us */
+                hle_sleep_us((uint64_t)((double)(due - now - spin) / freq * 1e6));
             while (SDL_GetPerformanceCounter() < due) {}
             hle_block_end();
             now = due;

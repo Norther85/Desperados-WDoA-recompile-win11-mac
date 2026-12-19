@@ -152,6 +152,19 @@ static void w_connect(void) {
     if (connect(fd_of(A32(0)), (struct sockaddr *)&a, sizeof a) != 0) FAIL(3);
     RET(0, 3);
 }
+static void w_accept(void) {                             /* (s, &addr, &addrlen) */
+    struct sockaddr_in a;
+    socklen_t l = sizeof a;
+    int fd = accept(fd_of(A32(0)), (struct sockaddr *)&a, &l);
+    if (fd < 0 || fd >= 0x10000) { if (fd >= 0) close(fd); g_wsa_error = wsa_errno(errno); RET(INVALID_SOCKET, 3); }
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    g_ipx[fd >> 3] &= (uint8_t)~(1 << (fd & 7));
+    if (A32(1)) to_guest(&a, (uint8_t *)APTR(1));
+    if (A32(2)) MEM32(A32(2)) = 16;
+    RET(SOCK_BASE + (uint32_t)fd, 3);
+}
 static void w_listen(void) { if (listen(fd_of(A32(0)), (int)A32(1)) != 0) FAIL(2); RET(0, 2); }
 static int nettrace(void) { static int on = -1; if (on < 0) on = getenv("HLE_NETTRACE") != NULL; return on; }
 /* a datagram the guest broadcast (255.255.255.255), for a host that also
@@ -403,6 +416,7 @@ static void w_select(void) {
 #define SHIM2(ord, name, fn) { "wsock32.dll#" #ord, fn }, { name, fn }
 const win32hle_shim win32hle_wsock32[] = {
     SHIM2(1111, "EnumProtocolsA", w_EnumProtocolsA),
+    SHIM2(1, "accept", w_accept),
     SHIM2(2, "bind", w_bind),
     SHIM2(3, "closesocket", w_closesocket),
     SHIM2(4, "connect", w_connect),

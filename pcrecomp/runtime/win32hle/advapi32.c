@@ -1,7 +1,8 @@
 /*
  * advapi32.c - the registry, and the small system DLLs a game links for one
  * or two calls each: COMCTL32 (its version and InitCommonControls),
- * VERSION (file version resources) and SHELL32.
+ * VERSION (file version resources), SHELL32 (with the user's shell folders,
+ * on drive U:) and SHLWAPI's path helpers.
  *
  * The registry is in memory: a tree of keys, each with named values. A host
  * seeds what the game expects an installer to have written
@@ -14,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include "win32hle.h"
 
 #define ERROR_SUCCESS        0u
@@ -223,6 +226,23 @@ static void r_RegQueryInfoKeyA(void) {                   /* (key, class, &classN
     if (A32(11)) MEM32(A32(11)) = 0, MEM32(A32(11) + 4) = 0;
     RET(ERROR_SUCCESS, 12);
 }
+static void r_RegEnumValueA(void) {                      /* (key, index, name, &nameN, 0, &type, data, &dataN) */
+    rkey_t *k = root_of(A32(0));
+    value_t *v = k ? k->values : NULL;
+    for (uint32_t i = 0; v && i < A32(1); i++) v = v->next;
+    if (!v) RET(ERROR_NO_MORE_ITEMS, 8);
+    uint32_t n = (uint32_t)strlen(v->name);
+    if (!A32(3) || MEM32(A32(3)) <= n) { if (A32(3)) MEM32(A32(3)) = n + 1; RET(ERROR_MORE_DATA, 8); }
+    memcpy(ASTR(2), v->name, n + 1);
+    MEM32(A32(3)) = n;
+    if (A32(5)) MEM32(A32(5)) = v->type;
+    if (A32(7)) {
+        uint32_t have = MEM32(A32(7));
+        MEM32(A32(7)) = v->size;
+        if (A32(6)) { if (have < v->size) RET(ERROR_MORE_DATA, 8); memcpy(APTR(6), v->data, v->size); }
+    }
+    RET(ERROR_SUCCESS, 8);
+}
 static void r_GetUserNameA(void) { if (A32(1) && MEM32(A32(1)) > 6) { strcpy(ASTR(0), "player"); MEM32(A32(1)) = 7; RET(1, 2); } RET(0, 2); }
 
 /* ---- COMCTL32 ---- */
@@ -246,7 +266,156 @@ static void v_VerQueryValueA(void) { if (A32(3)) MEM32(A32(3)) = 0; RET(0, 4); }
 
 /* ---- SHELL32 ---- */
 static void s_FindExecutableA(void) { if (A32(2)) MEM8(A32(2)) = 0; RET(31u, 3); }   /* SE_ERR_NOASSOC */
+/* Files dropped on the window: none ever are (WM_DROPFILES is not sent). */
+static void s_DragAcceptFiles(void) { RETV(2); }
+static void s_DragQueryFileA(void) { if (A32(2) && A32(3)) MEM8(A32(2)) = 0; RET(0, 4); }   /* (drop, index, buf, n) */
+static void s_DragFinish(void) { RETV(1); }
 static void s_ShellExecuteA(void) { fprintf(stderr, "[shell32] ShellExecuteA(%s): not on this host\n", ASTR(2) ? ASTR(2) : ""); RET(31u, 6); }
+
+/* ---- The user's shell folders (SHGetFolderPathA) ----
+ * On Windows, My Documents and the rest are under C:\Users\<name>. Here they
+ * are under one host folder the guest sees as drive U: (hle_set_profile;
+ * apphost gives it <write folder>/User), so a game that saves into My
+ * Documents -- Commandos' 2009 release keeps saves and settings in
+ * Documents\Pyro Studios\Commandos\OUTPUT -- saves beside everything else it
+ * writes. With no profile set, C:\Users\Player. */
+#ifndef ERROR_PATH_NOT_FOUND
+#define ERROR_PATH_NOT_FOUND 3u
+#endif
+#ifndef ERROR_ACCESS_DENIED
+#define ERROR_ACCESS_DENIED 5u
+#endif
+#ifndef ERROR_ALREADY_EXISTS
+#define ERROR_ALREADY_EXISTS 183u
+#endif
+static int g_profile_set, g_profile_mapped;
+static char g_profile[1024];
+
+/* The user's folders are drive U:, host_dir, made when the game first asks
+ * for one of them (a run that only maps the game, --dry, leaves no folder).
+ * A drive needs its folder there (hle_set_drive takes its realpath): one
+ * made by an earlier run is mapped now, a new one once made. */
+void hle_set_profile(const char *host_dir) {
+    struct stat st;
+    snprintf(g_profile, sizeof g_profile, "%s", host_dir);
+    g_profile_set = 1;
+    g_profile_mapped = stat(host_dir, &st) == 0 && S_ISDIR(st.st_mode);
+    hle_set_drive('U', g_profile_mapped ? host_dir : NULL);
+}
+static void profile_make(void) {
+    if (!g_profile_set || g_profile_mapped) return;
+    if (mkdir(g_profile, 0755) == 0 || errno == EEXIST) hle_set_drive('U', g_profile), g_profile_mapped = 1;
+}
+/* U: made and mapped, for a caller outside the shell folders (SDL_GetPrefPath). */
+int hle_profile_ready(void) { profile_make(); return g_profile_mapped; }
+
+static const char *shell_folder(uint32_t csidl) {
+    switch (csidl & 0xFF) {                      /* the rest is flags (CSIDL_FLAG_CREATE 0x8000) */
+    case 0x00: case 0x10: return "Desktop";      /* CSIDL_DESKTOP, CSIDL_DESKTOPDIRECTORY */
+    case 0x05: return "Documents";               /* CSIDL_PERSONAL: My Documents */
+    case 0x0D: return "Music";                   /* CSIDL_MYMUSIC */
+    case 0x0E: return "Videos";                  /* CSIDL_MYVIDEO */
+    case 0x27: return "Pictures";                /* CSIDL_MYPICTURES */
+    case 0x1A: return "AppData\\Roaming";        /* CSIDL_APPDATA */
+    case 0x1C: return "AppData\\Local";          /* CSIDL_LOCAL_APPDATA */
+    case 0x23: return "ProgramData";             /* CSIDL_COMMON_APPDATA */
+    case 0x2E: return "Public\\Documents";       /* CSIDL_COMMON_DOCUMENTS */
+    case 0x28: return "";                        /* CSIDL_PROFILE */
+    default:   return NULL;
+    }
+}
+
+/* Every folder on the way to guest made, as SHCreateDirectoryExA does: 0 when
+ * the last one is new, ERROR_ALREADY_EXISTS when it was there already. */
+static uint32_t make_dirs(const char *guest) {
+    char part[1024], host[1024];
+    size_t n = strlen(guest);
+    uint32_t rc = ERROR_PATH_NOT_FOUND;
+    if (!n) return ERROR_PATH_NOT_FOUND;
+    if (n >= sizeof part) return 206u;                         /* ERROR_FILENAME_EXCED_RANGE */
+    if ((guest[0] == 'U' || guest[0] == 'u') && guest[1] == ':') profile_make();   /* U:'s own folder */
+    for (size_t i = 1; i <= n; i++) {
+        if (i < n && guest[i] != '\\' && guest[i] != '/') continue;
+        if (guest[i - 1] == '\\' || guest[i - 1] == '/' || guest[i - 1] == ':') continue;   /* a root, or a doubled separator */
+        memcpy(part, guest, i), part[i] = 0;
+        hle_host_path_for_write(part, host, sizeof host, 0);
+        if (mkdir(host, 0755) == 0) { hle_path_changed(); rc = 0; }
+        else if (errno == EEXIST) rc = ERROR_ALREADY_EXISTS;
+        else return errno == EACCES || errno == EROFS ? ERROR_ACCESS_DENIED : ERROR_PATH_NOT_FOUND;
+    }
+    return rc;
+}
+
+static void s_SHGetFolderPathA(void) {                  /* (hwnd, csidl, token, flags, path) -> HRESULT */
+    uint32_t csidl = A32(1);
+    char *out = ASTR(4);
+    const char *sub = shell_folder(csidl);
+    if (!sub) {
+        fprintf(stderr, "[shell32] SHGetFolderPathA(CSIDL 0x%X): no such folder here\n", csidl);
+        if (out) *out = 0;
+        RET(0x80070057u, 5);                            /* E_INVALIDARG */
+    }
+    char guest[260];
+    snprintf(guest, sizeof guest, "%s%s", g_profile_set ? "U:\\" : "C:\\Users\\Player\\", sub);
+    size_t l = strlen(guest);
+    if (l > 3 && guest[l - 1] == '\\') guest[--l] = 0;
+    make_dirs(guest);         /* made even without CSIDL_FLAG_CREATE: games write into My Documents unasked */
+    if (out) memcpy(out, guest, l + 1);
+    RET(0, 5);                                          /* S_OK */
+}
+static void s_SHCreateDirectoryExA(void) {              /* (hwnd, path, sa) -> a Win32 error */
+    RET(ASTR(1) ? make_dirs(ASTR(1)) : ERROR_PATH_NOT_FOUND, 3);
+}
+
+/* ---- SHLWAPI: path helpers ---- */
+static void p_PathFileExistsA(void) {                   /* (path) -> BOOL: a file or a folder */
+    char host[1024];
+    struct stat st;
+    const char *g = ASTR(0);
+    RET(g && *g && hle_host_path(g, host, sizeof host) && stat(host, &st) == 0 ? 1u : 0u, 1);
+}
+/* "." and ".." folded away, as PathCanonicalizeA does; the root kept. */
+static void canonicalize(char *p) {
+    char out[1024];
+    size_t root = 0, k;
+    if (p[0] && p[1] == ':') root = p[2] == '\\' ? 3 : 2;
+    else if (p[0] == '\\' && p[1] == '\\') root = 2;
+    else if (p[0] == '\\') root = 1;
+    memcpy(out, p, root);
+    k = root;
+    for (const char *s = p + root; *s; ) {
+        const char *e = strchr(s, '\\');
+        size_t len = e ? (size_t)(e - s) : strlen(s);
+        if (len == 2 && s[0] == '.' && s[1] == '.') {
+            while (k > root && out[k - 1] == '\\') k--;
+            while (k > root && out[k - 1] != '\\') k--;
+        } else if (len && !(len == 1 && s[0] == '.')) {
+            memcpy(out + k, s, len), k += len;
+            if (e) out[k++] = '\\';
+        }
+        if (!e) break;
+        s = e + 1;
+    }
+    out[k] = 0;
+    strcpy(p, out);
+}
+/* PathAppendA(path, more): more joined on with one backslash (its own leading
+ * ones dropped, unless it is a UNC path), or more alone if it has a drive;
+ * then canonicalized. FALSE past MAX_PATH. */
+static void p_PathAppendA(void) {
+    char *path = ASTR(0), t[1024];
+    const char *more = ASTR(1);
+    if (!path || !more) RET(0, 2);
+    if (!(more[0] == '\\' && more[1] == '\\')) while (*more == '\\') more++;
+    size_t l = strlen(path);
+    if ((more[0] && more[1] == ':') || more[0] == '\\' || !l) snprintf(t, sizeof t, "%s", more);
+    else if (!*more) snprintf(t, sizeof t, "%s", path);
+    else snprintf(t, sizeof t, "%s%s%s", path, path[l - 1] != '\\' ? "\\" : "", more);
+    if (strlen(t) >= 260) RET(0, 2);
+    canonicalize(t);
+    strcpy(path, t);
+    RET(1, 2);
+}
 
 const win32hle_shim win32hle_advapi32[] = {
     { "RegOpenKeyExA", r_RegOpenKeyExA }, { "RegOpenKeyA", r_RegOpenKeyA }, { "RegCreateKeyA", r_RegCreateKeyA },
@@ -254,6 +423,7 @@ const win32hle_shim win32hle_advapi32[] = {
     { "RegQueryValueExA", r_RegQueryValueExA }, { "RegSetValueExA", r_RegSetValueExA },
     { "RegDeleteValueA", r_RegDeleteValueA }, { "RegDeleteKeyA", r_RegDeleteKeyA },
     { "RegEnumKeyExA", r_RegEnumKeyExA }, { "RegEnumKeyA", r_RegEnumKeyA }, { "RegQueryInfoKeyA", r_RegQueryInfoKeyA },
+    { "RegEnumValueA", r_RegEnumValueA },
     { "GetUserNameA", r_GetUserNameA },
     { "comctl32.dll#17", c_InitCommonControls }, { "InitCommonControls", c_InitCommonControls },
     { "InitCommonControlsEx", c_InitCommonControlsEx }, { "DllGetVersion", c_DllGetVersion },
@@ -262,5 +432,8 @@ const win32hle_shim win32hle_advapi32[] = {
     { "GetFileVersionInfoSizeA", v_GetFileVersionInfoSizeA }, { "GetFileVersionInfoA", v_GetFileVersionInfoA },
     { "VerQueryValueA", v_VerQueryValueA },
     { "FindExecutableA", s_FindExecutableA }, { "ShellExecuteA", s_ShellExecuteA },
+    { "SHGetFolderPathA", s_SHGetFolderPathA }, { "SHCreateDirectoryExA", s_SHCreateDirectoryExA },
+    { "PathFileExistsA", p_PathFileExistsA }, { "PathAppendA", p_PathAppendA },
+    { "DragAcceptFiles", s_DragAcceptFiles }, { "DragQueryFileA", s_DragQueryFileA }, { "DragFinish", s_DragFinish },
     { 0, 0 }
 };

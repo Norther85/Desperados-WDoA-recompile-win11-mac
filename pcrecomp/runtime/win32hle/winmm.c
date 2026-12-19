@@ -50,7 +50,7 @@ static void *mmtimer(void *arg) {
     uint32_t due = hle_ticks_ms() + g_mmt[i].delay;
     for (;;) {
         int32_t wait = (int32_t)(due - hle_ticks_ms());
-        if (wait > 0) usleep((useconds_t)wait * 1000u);
+        if (wait > 0) hle_sleep_us((uint64_t)wait * 1000u);   /* on time: see hle_sleep_us */
         if (g_mmt[i].killed) break;
         __sync_fetch_and_add(&g_mmt[i].inflight, 1);
         if (!g_mmt[i].killed) {

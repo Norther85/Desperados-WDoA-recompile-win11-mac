@@ -719,6 +719,30 @@ void (*hle_input_hook)(void);                           /* the input state chang
  * relative axes read it. A cursor that moves counts; one put somewhere
  * (SetCursorPos, hle_input_cursor) does not, as on Windows. */
 static int g_raw_x, g_raw_y;
+/* Double clicks, as Windows makes them: a second press of the same button, on
+ * the same window, within the double-click time (500 ms) and inside the
+ * double-click rectangle (SM_CXDOUBLECLK by SM_CYDOUBLECLK, 4 by 4, around the
+ * first press) comes as WM_xBUTTONDBLCLK to a window whose class has
+ * CS_DBLCLKS, and a third press starts over. Commandos' men run to a place
+ * double-clicked: given two WM_LBUTTONDOWNs they walked there. */
+#define CS_DBLCLKS 0x0008u
+static uint32_t g_dblclk_ms = 500;
+static struct { uint32_t msg, hwnd, at; int x, y; } g_first_press;
+static uint32_t double_click(uint32_t t, uint32_t message, int sx, int sy) {
+    if (message != WM_LBUTTONDOWN && message != WM_RBUTTONDOWN && message != WM_MBUTTONDOWN) return message;
+    uint32_t now = hle_ticks_ms();
+    win_t *x = t ? W(t) : NULL;
+    if (x && (g_cls[x->cls].style & CS_DBLCLKS) && g_first_press.msg == message && g_first_press.hwnd == t &&
+        now - g_first_press.at <= g_dblclk_ms && abs(sx - g_first_press.x) * 2 <= 4 && abs(sy - g_first_press.y) * 2 <= 4) {
+        g_first_press.msg = 0;
+        return message + 2;                              /* WM_xBUTTONDOWN + 2: WM_xBUTTONDBLCLK */
+    }
+    g_first_press.msg = message, g_first_press.hwnd = t, g_first_press.at = now, g_first_press.x = sx, g_first_press.y = sy;
+    return message;
+}
+static void u_GetDoubleClickTime(void) { RET(g_dblclk_ms, 0); }
+static void u_SetDoubleClickTime(void) { g_dblclk_ms = A32(0) ? A32(0) : 500; RET(1, 1); }
+
 void hle_input_mouse(uint32_t message, int sx, int sy) {
     g_raw_x += sx - g_cursor_x, g_raw_y += sy - g_cursor_y;
     g_cursor_x = sx, g_cursor_y = sy;
@@ -737,6 +761,7 @@ void hle_input_mouse(uint32_t message, int sx, int sy) {
     }
     /* DirectInput hears of it whether or not a window is there to message
      * (a game reading the mouse before its window, or over none of it) */
+    message = double_click(t, message, sx, sy);
     if (t) q_push(t, message, mk_state(), ((uint32_t)(cy & 0xFFFF) << 16) | (uint32_t)(cx & 0xFFFF));
     if (hle_input_hook) hle_input_hook();
 }
@@ -1528,6 +1553,24 @@ static void u_GetDlgItemTextA(void) { uint32_t c = dlg_item(A32(0), A32(1)); if 
 static void u_CheckDlgButton(void) { uint32_t c = dlg_item(A32(0), A32(1)); if (c) hle_send(c, 0xF1u, A32(2), 0); RET(c != 0, 3); }
 static void u_IsDlgButtonChecked(void) { uint32_t c = dlg_item(A32(0), A32(1)); RET(c ? hle_send(c, 0xF0u, 0, 0) : 0u, 2); }
 static void u_GetNextDlgTabItem(void) { RET(next_tab(A32(0), A32(1), A32(2) != 0), 3); }
+static void u_GetDlgItemInt(void) {                      /* (dlg, id, &ok, signed) */
+    uint32_t c = dlg_item(A32(0), A32(1)), mark = hle_scratch_mark(), buf = hle_scratch_copy("", 32);
+    uint32_t n = c ? hle_send(c, WM_GETTEXT, 32, buf) : 0;
+    char *s = (char *)hle_ptr(buf), *end = s;
+    long v = n ? strtol(s, &end, 10) : 0;
+    int ok = n && end != s && (A32(3) || v >= 0);
+    hle_scratch_release(mark);
+    if (A32(2)) MEM32(A32(2)) = (uint32_t)ok;
+    RET(ok ? (uint32_t)v : 0u, 4);
+}
+static void u_SetDlgItemInt(void) {                      /* (dlg, id, value, signed) */
+    char s[16];
+    snprintf(s, sizeof s, A32(3) ? "%d" : "%u", A32(2));
+    uint32_t c = dlg_item(A32(0), A32(1)), mark = hle_scratch_mark(), buf = hle_scratch_copy(s, sizeof s);
+    if (c) hle_send(c, WM_SETTEXT, 0, buf);
+    hle_scratch_release(mark);
+    RET(c != 0, 4);
+}
 
 /* ---- classes and windows ---- */
 static void u_RegisterClassA(void) {                     /* WNDCLASSA: style, proc, clsExtra, wndExtra, hinst, icon, cursor, brush, menu, name */
@@ -1602,6 +1645,8 @@ static void u_UpdateWindow(void) {
     RET(x != NULL, 1);
 }
 static void u_CloseWindow(void) { RET(W(A32(0)) != NULL, 1); }   /* minimize: nothing to minimize to */
+static void u_IsIconic(void) { RET(0, 1); }                        /* never minimized (see CloseWindow) */
+static void u_UnregisterClassA(void) { RET(1, 2); }
 
 static void u_GetParent(void) { win_t *x = W(A32(0)); RET(x ? (x->parent ? x->parent : x->owner) : 0u, 1); }
 static void u_GetWindow(void) {                          /* (h, cmd) */
@@ -1980,7 +2025,10 @@ static void u_MapVirtualKeyA(void) {                     /* (code, type) */
     uint32_t code = A32(0), type = A32(1);
     if (type == 0) RET(scan_of[code & 0xFF], 2);         /* VK -> scan */
     if (type == 1) { for (int i = 0; i < 256; i++) if (scan_of[i] == code && code) RET((uint32_t)i, 2); RET(0, 2); }   /* scan -> VK */
-    if (type == 2) RET((uint32_t)vk_char(code, 0) & 0xFFu, 2);   /* VK -> char */
+    /* VK -> its character, unshifted: a letter's is its capital, whatever the
+     * Shift and Caps Lock (Commandos looks its shortcut keys up as 'C', 'S',
+     * 'H': given 'c' it found none, and they did nothing) */
+    if (type == 2) RET(code >= 'A' && code <= 'Z' ? code : (uint32_t)vk_char(code, 0) & 0xFFu, 2);
     RET(0, 2);
 }
 static void u_GetKeyNameTextA(void) {                    /* (lParam, buf, n) */
@@ -2030,6 +2078,24 @@ static void m_ret1_2(void) { RET(1, 2); }
 static void m_ret0_5(void) { RET(0, 5); }
 
 /* GetSystemMetrics: the screen is the game's display mode. */
+/* The few SystemParametersInfo actions games ask: the work area (the screen),
+ * the screen saver and the Win9x "screen saver running" switch that kept
+ * Ctrl-Alt-Del and Alt-Tab away. Anything else succeeds without changing. */
+static void u_SystemParametersInfoA(void) {              /* (action, param, pv, winini) */
+    uint32_t a = A32(0), pv = A32(2);
+    switch (a) {
+    case 0x30:                                           /* SPI_GETWORKAREA */
+        if (pv) MEM32(pv) = 0, MEM32(pv + 4) = 0, MEM32(pv + 8) = (uint32_t)g_screen_w, MEM32(pv + 12) = (uint32_t)g_screen_h;
+        break;
+    case 0x10: case 0x0E: case 0x72: case 0x50: case 0x51: case 0x52: case 0x53: case 0x54:
+        if (pv) MEM32(pv) = 0;                           /* screen saver active / timeout, power off: no */
+        break;
+    case 0x61:                                           /* SPI_SETSCREENSAVERRUNNING: the old value */
+        if (pv) MEM32(pv) = 0;
+        break;
+    }
+    RET(1, 4);
+}
 static void u_GetSystemMetrics(void) {
     switch (A32(0)) {
     case 0: case 16: case 78: RET((uint32_t)g_screen_w, 1);   /* SM_CXSCREEN, CXFULLSCREEN, CXVIRTUALSCREEN */
@@ -2052,6 +2118,7 @@ static void u_GetSystemMetrics(void) {
 
 /* resources the presenter does not draw: handles that are not NULL */
 static void u_LoadIconA(void)        { RET(0x1C000001u, 2); }
+static void u_DestroyIcon(void)      { RET(1, 1); }   /* icons are not objects here */
 /* Cursors from the guest's own resources: a 32x32 monochrome cursor, as the
  * Westwood games ship, is kept as its masks so screen.c can show it. Any
  * other cursor (a system one, colour, another size) is the stand-in handle,
@@ -2226,6 +2293,29 @@ static void u_InsertMenuA(void)     { menu_t *m = MENU(A32(0)); menu_add(m, A32(
 static void u_ModifyMenuA(void)     { menu_t *m = MENU(A32(0)); mitem *it = menu_find(m, A32(1), A32(2)); if (it) { it->flags = A32(2) & ~(MF_BYPOSITION | MF_END); if (!(A32(2) & MF_POPUP) && ASTR(4)) snprintf(it->text, sizeof it->text, "%s", ASTR(4)); } RET(it ? 1u : 0u, 5); }
 static void u_DeleteMenu(void)      { menu_t *m = MENU(A32(0)); mitem *it = menu_find(m, A32(1), A32(2)); if (it && m) { int i = (int)(it - m->it); memmove(&m->it[i], &m->it[i + 1], (size_t)(m->n - i - 1) * sizeof *it); m->n--; } RET(it ? 1u : 0u, 3); }
 static void u_RemoveMenu(void)      { u_DeleteMenu(); }
+/* (menu, item, by position, &MENUITEMINFOA): cbSize, fMask, fType, fState, wID,
+ * hSubMenu, hbmpChecked, hbmpUnchecked, dwItemData, dwTypeData, cch */
+static void u_GetMenuItemInfoA(void) {
+    menu_t *m = MENU(A32(0));
+    mitem *it = NULL;
+    if (m && A32(2)) { int p = (int)A32(1); it = p >= 0 && p < m->n ? &m->it[p] : NULL; }
+    else if (m) it = menu_find(m, A32(1), 0);
+    uint32_t mi = A32(3);
+    if (!it || !mi) RET(0, 4);
+    uint32_t mask = MEM32(mi + 4);
+    if (mask & 0x01u) MEM32(mi + 12) = it->flags & (MF_GRAYED | MF_DISABLED | MF_CHECKED);   /* MIIM_STATE */
+    if (mask & 0x02u) MEM32(mi + 16) = it->id;                                               /* MIIM_ID */
+    if (mask & 0x04u) MEM32(mi + 20) = it->sub;                                              /* MIIM_SUBMENU */
+    if (mask & 0x08u) MEM32(mi + 24) = MEM32(mi + 28) = 0;                                   /* MIIM_CHECKMARKS */
+    if (mask & 0x20u) MEM32(mi + 32) = 0;                                                    /* MIIM_DATA */
+    if (mask & 0x10u) {                                                                      /* MIIM_TYPE */
+        MEM32(mi + 8) = it->flags & MF_SEPARATOR;
+        uint32_t n = (uint32_t)strlen(it->text), cap = MEM32(mi + 40), out = MEM32(mi + 36);
+        if (out && cap) { uint32_t k = n < cap - 1 ? n : cap - 1; memcpy(hle_ptr(out), it->text, k); MEM8(out + k) = 0; }
+        MEM32(mi + 40) = n;
+    }
+    RET(1, 4);
+}
 static void u_GetMenuItemCount(void){ menu_t *m = MENU(A32(0)); RET(m ? (uint32_t)m->n : 0xFFFFFFFFu, 1); }
 static void u_GetSubMenu(void)      { menu_t *m = MENU(A32(0)); int p = (int)A32(1); RET(m && p >= 0 && p < m->n ? m->it[p].sub : 0u, 2); }
 static void u_GetMenuItemID(void)   { menu_t *m = MENU(A32(0)); int p = (int)A32(1); RET(m && p >= 0 && p < m->n ? (m->it[p].sub ? 0xFFFFFFFFu : m->it[p].id) : 0xFFFFFFFFu, 2); }
@@ -2370,7 +2460,7 @@ const win32hle_shim win32hle_user32[] = {
     { "EqualRect", u_EqualRect },
     { "IsRectEmpty", u_IsRectEmpty }, { "IntersectRect", u_IntersectRect }, { "UnionRect", u_UnionRect },
     { "AdjustWindowRect", u_AdjustWindowRect }, { "AdjustWindowRectEx", u_AdjustWindowRectEx },
-    { "FindWindowA", u_FindWindowA }, { "LoadIconA", u_LoadIconA }, { "LoadCursorA", u_LoadCursorA },
+    { "FindWindowA", u_FindWindowA }, { "LoadIconA", u_LoadIconA }, { "DestroyIcon", u_DestroyIcon }, { "LoadCursorA", u_LoadCursorA },
     { "LoadImageA", u_LoadImageA }, { "LoadBitmapA", u_LoadBitmapA }, { "LoadAcceleratorsA", u_LoadAcceleratorsA },
     { "LoadMenuA", u_LoadMenuA }, { "TranslateAcceleratorA", u_TranslateAcceleratorA },
     { "CreateMenu", u_CreateMenu }, { "CreatePopupMenu", u_CreatePopupMenu }, { "DestroyMenu", u_DestroyMenu },
@@ -2398,6 +2488,7 @@ const win32hle_shim win32hle_user32[] = {
     { "SetWindowLongA", u_SetWindowLongA }, { "GetWindowLongA", u_GetWindowLongA },
     { "GetWindowContextHelpId", u_GetWindowContextHelpId }, { "GetMenu", u_GetMenu },
     { "GetSystemMetrics", u_GetSystemMetrics }, { "GetClientRect", u_GetClientRect },
+    { "GetDoubleClickTime", u_GetDoubleClickTime }, { "SetDoubleClickTime", u_SetDoubleClickTime },
     { "GetWindowRect", u_GetWindowRect }, { "ClientToScreen", u_ClientToScreen },
     { "ScreenToClient", u_ScreenToClient }, { "MapWindowPoints", u_MapWindowPoints },
     { "WindowFromPoint", u_WindowFromPoint }, { "ChildWindowFromPoint", u_ChildWindowFromPoint },
@@ -2423,6 +2514,9 @@ const win32hle_shim win32hle_user32[] = {
     { "EndDialog", u_EndDialog }, { "IsDialogMessageA", u_IsDialogMessageA }, { "IsDialogMessage", u_IsDialogMessageA },
     { "GetDlgItem", u_GetDlgItem }, { "GetDlgCtrlID", u_GetDlgCtrlID }, { "SendDlgItemMessageA", u_SendDlgItemMessageA },
     { "SetDlgItemTextA", u_SetDlgItemTextA }, { "GetDlgItemTextA", u_GetDlgItemTextA },
+    { "GetDlgItemInt", u_GetDlgItemInt }, { "SetDlgItemInt", u_SetDlgItemInt },
+    { "IsIconic", u_IsIconic }, { "UnregisterClassA", u_UnregisterClassA },
+    { "GetMenuItemInfoA", u_GetMenuItemInfoA }, { "SystemParametersInfoA", u_SystemParametersInfoA },
     { "CheckDlgButton", u_CheckDlgButton }, { "IsDlgButtonChecked", u_IsDlgButtonChecked },
     { "GetNextDlgTabItem", u_GetNextDlgTabItem },
     { "SetTimer", u_SetTimer }, { "KillTimer", u_KillTimer },

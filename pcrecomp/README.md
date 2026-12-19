@@ -230,6 +230,12 @@ Build it with gcc `-m32` + 32-bit SDL2/SDL2_ttf; `runtime/win32hle/build_selftes
 builds and runs the headless selftests. Still out of scope: guest SEH / C++
 exceptions, and DirectX past DirectDraw 2 / DirectSound 1.
 
+On a Mac (Apple silicon or Intel) it runs 64-bit, the guest's 4 GB at a fixed
+base: `tools/macport/macport.py` takes a lifted project from its CD image to a
+native `.app` (doctor, disc, census, init, build, smoke test, app), with the CD
+drive, CD audio, Miles and ActiveMovie movies answered. Commandos: Behind Enemy
+Lines was the first through it. See [docs/MACOS.md](docs/MACOS.md).
+
 ## The Projects That Built This
 
 Every tool here was forged in the fires of an actual recompilation project.

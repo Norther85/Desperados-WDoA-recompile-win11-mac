@@ -144,12 +144,17 @@ static void hand_wait(unsigned gen) {
 #endif
 }
 
+/* The SSE registers travel with a thread too: lifted SSE code keeps values
+ * in g_xmm across loop back-edges, which are yield points, so another
+ * thread's turn there (an audio callback mixing with SSE) clobbered them. */
 typedef struct {
     uint32_t eax, ecx, edx, esp, ebx, esi, edi, ebp, fs, cur;
     double   st[8];
     int      fp_top;
     uint16_t fpu_cw;
     uint64_t mm[8];
+    xmm_t    xmm[8];
+    uint32_t mxcsr;
 } regs_t;
 
 static void regs_save(regs_t *r) {
@@ -158,6 +163,7 @@ static void regs_save(regs_t *r) {
     r->fs=g_fs_base; r->cur=g_cur_func;
     memcpy(r->st, X87_TOP, sizeof r->st); r->fp_top=g_fp_top; r->fpu_cw=g_fpu_cw;
     memcpy(r->mm, g_mm, sizeof g_mm);
+    memcpy(r->xmm, g_xmm, sizeof g_xmm); r->mxcsr = g_mxcsr;
 }
 static void regs_load(const regs_t *r) {
     g_eax=r->eax; g_ecx=r->ecx; g_edx=r->edx; g_esp=r->esp;
@@ -165,6 +171,7 @@ static void regs_load(const regs_t *r) {
     g_fs_base=r->fs; g_cur_func=r->cur;
     memcpy(X87_TOP, r->st, sizeof r->st); g_fp_top=r->fp_top; g_fpu_cw=r->fpu_cw;
     memcpy(g_mm, r->mm, sizeof g_mm);
+    memcpy(g_xmm, r->xmm, sizeof g_xmm); g_mxcsr = r->mxcsr;
 }
 
 /* A guest thread's stack and simulated TIB. Lifted code reads fs:[n] as
@@ -193,6 +200,7 @@ void mach_enter(void) {
             g_ms.r.esp    = lo + GUEST_STACK - 64;
             g_ms.r.fs     = make_tib(lo, lo + GUEST_STACK);
             g_ms.r.fpu_cw = 0x027F;
+            g_ms.r.mxcsr  = 0x1F80;
             g_ms.inited   = 1;
         }
         mach_take();
@@ -259,7 +267,7 @@ recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
  * Each shim gets a synthetic VA in a reserved range that no real image uses. */
 #define SHIM_BASE  0x7F000000u
 #define SHIM_STEP  16u
-#define MAX_SHIMS  2048
+#define MAX_SHIMS  8192
 static struct { const char *name; recomp_func_t fn; uint32_t va; } g_shim[MAX_SHIMS];
 static int g_shim_n;
 
@@ -274,9 +282,22 @@ int win32hle_register(const win32hle_shim *shims) {
     }
     return added;
 }
+/* Data imports: a DLL's exported variable (msvcr120's _acmdln, _fmode) is
+ * bound by the address of a guest variable, not by code. A module registers
+ * a getter that makes the variable on first use (guest memory is up by the
+ * time anything binds). */
+#define MAX_DATA 64
+static struct { const char *name; uint32_t (*get)(void); } g_data[MAX_DATA];
+static int g_data_n;
+void win32hle_register_data(const char *name, uint32_t (*get)(void)) {
+    if (g_data_n >= MAX_DATA) hle_fatal("too many data imports");
+    g_data[g_data_n].name = name, g_data[g_data_n].get = get, g_data_n++;
+}
 uint32_t hle_resolve(const char *name) {
     for (int i = 0; i < g_shim_n; i++)
         if (!strcmp(g_shim[i].name, name)) return g_shim[i].va;
+    for (int i = 0; i < g_data_n; i++)
+        if (!strcmp(g_data[i].name, name)) return g_data[i].get();
     return 0;
 }
 const char *hle_name(uint32_t va) {
@@ -406,6 +427,23 @@ uint32_t hle_call_guest(uint32_t va, int nargs, const uint32_t *args) {
     regs_t saved; regs_save(&saved);
     for (int i = nargs - 1; i >= 0; i--) PUSH32(g_esp, args[i]);
     PUSH32(g_esp, RECOMP_RETADDR);
+    f();
+    uint32_t eax = g_eax;
+    regs_load(&saved);
+    mach_leave();
+    return eax;
+}
+
+/* The same for a thiscall method (MSVC: `this` in ecx, the rest stdcall). */
+uint32_t hle_call_guest_this(uint32_t va, uint32_t self, int nargs, const uint32_t *args) {
+    mach_enter();
+    recomp_func_t f = recomp_lookup(va);
+    if (!f) f = recomp_lookup_import(va);
+    if (!f) hle_fatal("no lifted function at 0x%08X", va);
+    regs_t saved; regs_save(&saved);
+    for (int i = nargs - 1; i >= 0; i--) PUSH32(g_esp, args[i]);
+    PUSH32(g_esp, RECOMP_RETADDR);
+    g_ecx = self;
     f();
     uint32_t eax = g_eax;
     regs_load(&saved);

@@ -1,14 +1,39 @@
 # =============================================================================
-# Desperados: Wanted Dead or Alive - static recompilation host (32-bit, MSVC x86)
+# Desperados: Wanted Dead or Alive - static recompilation host
 #
-# The whole pipeline, requirements checked first, is ..\build.ps1. By hand:
+# Windows (32-bit, MSVC x86): the whole pipeline, requirements checked first,
+# is ..\build.ps1. By hand:
 #   py -3 tools/rebase.py && py -3 tools/catalog.py && py -3 run_lift.py
 #   build.cmd                # vcvarsall amd64_x86 + CMake + Ninja -> build/desperados.exe
 #   build\desperados.exe --run
+#
+# macOS (Apple silicon or Intel) or Linux: the same lifted code on
+# pcrecomp's win32hle host, built by ..\build-mac.sh (or macport.py build):
+#   cmake -S . -B build-mac -G Ninja && cmake --build build-mac
+#   build-mac/desperados --game game
 # =============================================================================
 cmake_minimum_required(VERSION 3.20)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 project(desperados C)
+
+if(NOT WIN32)
+  # A lifted Win32 game as a native program: win32hle answers its imports on
+  # SDL2 and the host's libc, and it opens its own window (mac/port.c).
+  set(PCRECOMP "${CMAKE_SOURCE_DIR}/../pcrecomp" CACHE PATH "pcrecomp checkout")
+  if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo)
+  endif()
+  include(${PCRECOMP}/cmake/pcrecomp_hle.cmake)
+  pcrecomp_hle_executable(desperados SOURCES mac/port.c mac/glpresent.c)
+  find_library(OPENGL_FRAMEWORK OpenGL)
+  if(OPENGL_FRAMEWORK)
+    target_link_libraries(desperados PRIVATE ${OPENGL_FRAMEWORK})
+  endif()
+  if(APPLE)
+    target_compile_options(desperados PRIVATE -Wno-deprecated-declarations)
+  endif()
+  return()
+endif()
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
   message(FATAL_ERROR "the host must be 32-bit: use build.cmd (vcvarsall amd64_x86)")
